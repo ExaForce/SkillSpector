@@ -7,8 +7,7 @@ can be flipped at runtime.
 ``SKILLSPECTOR_EXA_BLOCK_THRESHOLD`` — unset (default) means 51, upstream's cut, and the patch
     passes upstream's result through unchanged. ``49`` is the value P6 chose (opt-in; it was the
     default from ``4e6863d1`` until the 2026-11-06 PR review, which judged its marginal trade of
-    about 2.2 malicious catches per benign block too costly at real-world malware prevalence;
-    see ``benchmark/results/recall-improvement-program.md``). An integer T in 21-80 blocks
+    about 2.2 malicious catches per benign block too costly at real-world malware prevalence). An integer T in 21-80 blocks
     (``DO_NOT_INSTALL``) when score >= T. Away from 51 the returned score is clamped so every score-keyed upstream consumer (CLI exit code, MCP ``safe_to_install``,
     which cut at ``RISK_THRESHOLD`` = 50) agrees with the recommendation: a block returns
     ``max(score, 51)``, a non-block ``min(score, 50)``; band and recommendation then follow

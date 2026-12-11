@@ -37,8 +37,6 @@ expect MEDIUM / ``CAUTION``, and the score is clamped to 51 (a block) where they
 50. Marked conditionally below, only while the effective threshold
 (``block_threshold()``) is <= 50. The entries are calibrated for 49 and for the
 default 51 (unmarked, passes); other values are not guaranteed green.
-
-Keep this list in sync with ``docs/superpowers/EXPECTED_TEST_FAILURES.md``.
 """
 
 from __future__ import annotations
