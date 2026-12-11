@@ -15,7 +15,7 @@ Two further candidates (LU2 archive-plus-password, LU3 integrity-check bypass) w
 offline and DROPped by the pre-registered precision bar, so they are not shipped here.
 
 The regex sources are copied verbatim from the offline prototype
-(``benchmark/benchmark/lure_candidates.py``); ``tests/exaforce/test_lure_rules.py`` compares the two so
+(``benchmark/benchmark/lure_candidates.py``); ``benchmark/tests/test_rulelab.py`` compares the two so
 they cannot drift. ``src/`` never imports from ``benchmark/``.
 
 The node runs through upstream ``static_runner``. Finding contexts carry ``CONTEXT_MARKER``, which the
