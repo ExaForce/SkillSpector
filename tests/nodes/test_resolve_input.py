@@ -17,6 +17,9 @@
 
 from pathlib import Path
 
+import pytest
+
+from skillspector.input_handler import TransitiveIngestTruncatedError
 from skillspector.nodes.resolve_input import resolve_input
 
 
@@ -27,6 +30,7 @@ def test_resolve_input_with_input_path_directory(tmp_path: Path) -> None:
     update = resolve_input(state)
     assert update["skill_path"] == str(tmp_path.resolve())
     assert update.get("temp_dir_for_cleanup") is None
+    assert update.get("selected_source_identity") == tmp_path.name
 
 
 def test_resolve_input_with_skill_path_only(tmp_path: Path) -> None:
@@ -36,6 +40,22 @@ def test_resolve_input_with_skill_path_only(tmp_path: Path) -> None:
     update = resolve_input(state)
     assert update["skill_path"] == str(tmp_path.resolve())
     assert update.get("temp_dir_for_cleanup") is None
+    assert update.get("selected_source_identity") == tmp_path.name
+
+
+def test_resolve_input_rejects_skill_path_with_symlinked_parent(tmp_path: Path) -> None:
+    """The skill_path-only route must enforce the same symlink policy as input_path."""
+    external_skill = tmp_path / "external" / "skill"
+    external_skill.mkdir(parents=True)
+    (external_skill / "SKILL.md").write_text("# External skill", encoding="utf-8")
+    symlinked_parent = tmp_path / "linked"
+    try:
+        symlinked_parent.symlink_to(external_skill.parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not supported on this filesystem")
+
+    with pytest.raises(ValueError, match="symlinked parent"):
+        resolve_input({"skill_path": str(symlinked_parent / external_skill.name)})
 
 
 def test_resolve_input_prefers_input_path_over_skill_path(tmp_path: Path) -> None:
@@ -54,3 +74,133 @@ def test_resolve_input_empty_input_returns_none_skill_path() -> None:
 
     update2 = resolve_input({"input_path": "  ", "skill_path": ""})
     assert update2["skill_path"] is None
+
+
+def test_workflow_budget_starts_before_input_materialization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Resolve, context construction, and analyzers reuse one already-started clock."""
+    captured: list[object] = []
+
+    class CapturingHandler:
+        primary_file_path = None
+
+        def __init__(
+            self, transitive_budget: object | None = None, *, allow_git_credentials: bool = True
+        ) -> None:
+            assert allow_git_credentials is True
+            assert transitive_budget is not None
+            assert getattr(transitive_budget, "started_at", None) is not None
+            captured.append(transitive_budget)
+
+        def resolve(self, _input_path: str) -> tuple[Path, str]:
+            return tmp_path, "directory"
+
+        def temp_dir_for_cleanup(self) -> None:
+            return None
+
+    monkeypatch.setattr("skillspector.nodes.resolve_input.InputHandler", CapturingHandler)
+
+    update = resolve_input({"input_path": str(tmp_path)})
+
+    assert update["workflow_resource_budget"] is captured[0]
+
+
+def test_transitive_truncation_is_typed_sanitized_and_cleaned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The node never converts a truncated remote child into a clean empty input."""
+    cleaned: list[bool] = []
+
+    class TruncatedHandler:
+        def __init__(
+            self, transitive_budget: object | None = None, *, allow_git_credentials: bool = True
+        ) -> None:
+            assert allow_git_credentials is True
+            assert transitive_budget is not None
+
+        def resolve(self, _input_path: str) -> tuple[Path, str]:
+            raise TransitiveIngestTruncatedError("byte_budget_exhausted", "download")
+
+        def cleanup(self) -> None:
+            cleaned.append(True)
+
+    monkeypatch.setattr("skillspector.nodes.resolve_input.InputHandler", TruncatedHandler)
+    with pytest.raises(TransitiveIngestTruncatedError) as raised:
+        resolve_input(
+            {
+                "input_path": "https://raw.githubusercontent.com/private/source",
+                "transitive_traversal_state": object(),
+            }
+        )
+
+    assert raised.value.truncation.as_dict() == {
+        "code": "byte_budget_exhausted",
+        "source_type": "download",
+        "message": "Transitive download ingest truncated (byte_budget_exhausted)",
+    }
+    assert cleaned == [True]
+    assert "private/source" not in str(raised.value)
+
+
+def test_selected_source_identity_from_resolved_git_and_archive_inputs() -> None:
+    """Identity follows successful materialization, including preserved archive roots."""
+    from skillspector.input_handler import selected_source_identity_for_input
+
+    temp_dir = Path("/tmp/skillspector_abc")
+    clone_root = temp_dir / "repo"
+    assert (
+        selected_source_identity_for_input(
+            "https://github.com/acme/example-skill.git",
+            source_type="git",
+            resolved_path=clone_root,
+            temp_dir=temp_dir,
+        )
+        == "example-skill"
+    )
+    assert (
+        selected_source_identity_for_input(
+            "git@github.com:acme/example-skill.git",
+            source_type="git",
+            resolved_path=clone_root,
+            temp_dir=temp_dir,
+        )
+        == "example-skill"
+    )
+    assert (
+        selected_source_identity_for_input(
+            "/tmp/packs/example-skill.zip",
+            source_type="zip",
+            resolved_path=temp_dir / "extracted",
+            temp_dir=temp_dir,
+        )
+        == "example-skill"
+    )
+    assert (
+        selected_source_identity_for_input(
+            "/tmp/packs/peer-skill.zip",
+            source_type="zip",
+            resolved_path=temp_dir / "extracted" / "example-skill",
+            temp_dir=temp_dir,
+        )
+        == "example-skill"
+    )
+    assert (
+        selected_source_identity_for_input(
+            "/tmp/skillspector_abc/repo",
+            source_type="directory",
+            resolved_path=clone_root,
+            temp_dir=None,
+        )
+        == "repo"
+    )
+
+
+def test_resolve_input_preserves_anonymous_git_policy() -> None:
+    with pytest.raises(ValueError, match="unauthenticated HTTPS"):
+        resolve_input(
+            {
+                "input_path": "git@github.com:org/private.git",
+                "allow_git_credentials": False,
+            }
+        )

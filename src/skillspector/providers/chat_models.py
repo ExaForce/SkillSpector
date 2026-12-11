@@ -25,13 +25,61 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
+from skillspector.inference_usage import (
+    register_chat_model_controls,
+    retained_chat_model_controls,
+)
+
 logger = logging.getLogger(__name__)
+MIN_SAMPLING_SEED = -(1 << 63)
+MAX_SAMPLING_SEED = (1 << 63) - 1
 
 
 def resolve_reasoning_effort() -> str | None:
     """Resolve the optional provider- and model-dependent reasoning effort."""
     reasoning_effort = os.environ.get("SKILLSPECTOR_REASONING_EFFORT", "").strip()
     return reasoning_effort or None
+
+
+def resolve_temperature() -> float | None:
+    """Resolve the optional temperature using the provider validation contract."""
+    raw_temperature = os.environ.get("SKILLSPECTOR_TEMPERATURE", "").strip()
+    if not raw_temperature:
+        return None
+    try:
+        temperature = float(raw_temperature)
+    except ValueError as exc:
+        raise ValueError("SKILLSPECTOR_TEMPERATURE must be a number between 0 and 1") from exc
+    if not 0 <= temperature <= 1:
+        raise ValueError("SKILLSPECTOR_TEMPERATURE must be between 0 and 1")
+    return temperature
+
+
+def resolve_seed() -> int | None:
+    """Resolve the optional seed within the portable signed 64-bit contract."""
+    raw_seed = os.environ.get("SKILLSPECTOR_SEED", "").strip()
+    if not raw_seed:
+        return None
+    try:
+        seed = int(raw_seed)
+    except ValueError as exc:
+        raise ValueError("SKILLSPECTOR_SEED must be an integer") from exc
+    if not MIN_SAMPLING_SEED <= seed <= MAX_SAMPLING_SEED:
+        raise ValueError("SKILLSPECTOR_SEED must be a signed 64-bit integer")
+    return seed
+
+
+def resolve_sampling_parameters(*, include_seed: bool = False) -> dict[str, float | int]:
+    """Resolve optional, validated sampling controls for hosted providers."""
+    parameters: dict[str, float | int] = {}
+    temperature = resolve_temperature()
+    if temperature is not None:
+        parameters["temperature"] = temperature
+
+    seed = resolve_seed() if include_seed else None
+    if seed is not None:
+        parameters["seed"] = seed
+    return parameters
 
 
 def validate_base_url(url: str | None) -> None:
@@ -64,6 +112,7 @@ def create_openai_compatible_chat_model(
     max_tokens: int,
     timeout: float | None = 120,
     default_headers: dict[str, str] | None = None,
+    default_reasoning_effort: str | None = None,
 ) -> BaseChatModel | None:
     """Create ``ChatOpenAI`` for providers serving OpenAI-compatible endpoints."""
     if credentials is None:
@@ -80,6 +129,21 @@ def create_openai_compatible_chat_model(
         "default_headers": default_headers,
     }
     reasoning_effort = resolve_reasoning_effort()
-    if reasoning_effort:
-        kwargs["reasoning_effort"] = reasoning_effort
-    return ChatOpenAI(**kwargs)
+    if reasoning_effort or default_reasoning_effort:
+        kwargs["reasoning_effort"] = reasoning_effort or default_reasoning_effort
+    sampling_parameters = resolve_sampling_parameters(include_seed=True)
+    kwargs.update(sampling_parameters)
+    chat_model = ChatOpenAI(**kwargs)
+    register_chat_model_controls(
+        chat_model,
+        retained_chat_model_controls(
+            chat_model,
+            ("temperature", "seed", "reasoning_effort"),
+        ),
+        requested_controls={
+            "temperature": sampling_parameters.get("temperature"),
+            "seed": sampling_parameters.get("seed"),
+            "reasoning_effort": reasoning_effort,
+        },
+    )
+    return chat_model

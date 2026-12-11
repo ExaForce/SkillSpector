@@ -24,9 +24,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from skillspector.input_handler import InputHandler
+from skillspector.input_handler import (
+    InputHandler,
+    TransitiveIngestTruncatedError,
+    selected_source_identity_for_input,
+    validate_local_input_path,
+)
 from skillspector.logging_config import get_logger
-from skillspector.state import SkillspectorState
+from skillspector.state import (
+    SkillspectorState,
+    ensure_workflow_resource_budget,
+)
 
 logger = get_logger(__name__)
 
@@ -42,30 +50,73 @@ def resolve_input(state: SkillspectorState) -> dict[str, object]:
     """
     input_path = state.get("input_path")
     skill_path = state.get("skill_path")
+    # The graph-wide clock starts before network, clone, archive, or local-path
+    # materialization. Build-context and every downstream analyzer reuse this
+    # exact object instead of restarting their own aggregate allowance.
+    workflow_budget = ensure_workflow_resource_budget(state)
 
     if input_path and isinstance(input_path, str) and input_path.strip():
-        handler = InputHandler()
+        handler = InputHandler(
+            transitive_budget=workflow_budget,
+            allow_git_credentials=state.get("allow_git_credentials", True),
+        )
         try:
             resolved, source_type = handler.resolve(input_path.strip())
-            update: dict[str, object] = {"skill_path": str(resolved)}
             temp_dir = handler.temp_dir_for_cleanup()
+            update: dict[str, object] = {
+                "skill_path": str(resolved),
+                "primary_file_path": handler.primary_file_path,
+                "selected_source_identity": selected_source_identity_for_input(
+                    input_path.strip(),
+                    source_type=source_type,
+                    resolved_path=resolved,
+                    temp_dir=temp_dir,
+                ),
+                "workflow_resource_budget": workflow_budget,
+            }
             if temp_dir is not None:
                 update["temp_dir_for_cleanup"] = str(temp_dir)
             else:
                 update["temp_dir_for_cleanup"] = None
             return update
+        except TransitiveIngestTruncatedError as exc:
+            # The graph has no directory to scan. Propagate a typed, sanitized
+            # signal instead of fabricating an empty directory (which would be
+            # indistinguishable from a successfully inspected empty input).
+            handler.cleanup()
+            logger.warning(
+                "Transitive input ingest truncated: %s/%s",
+                exc.truncation.source_type,
+                exc.truncation.code,
+            )
+            raise
         except (ValueError, FileNotFoundError):
             raise
 
     if skill_path and isinstance(skill_path, str) and skill_path.strip():
         try:
-            resolved = Path(skill_path).resolve()
+            resolved = validate_local_input_path(Path(skill_path))
             return {
                 "skill_path": str(resolved),
+                "primary_file_path": None,
+                "selected_source_identity": resolved.name or None,
                 "temp_dir_for_cleanup": None,
+                "workflow_resource_budget": workflow_budget,
             }
         except (OSError, RuntimeError) as e:
             logger.warning("Could not resolve skill_path: %s", e)
-            return {"skill_path": None, "temp_dir_for_cleanup": None}
+            return {
+                "skill_path": None,
+                "primary_file_path": None,
+                "selected_source_identity": None,
+                "temp_dir_for_cleanup": None,
+                "workflow_resource_budget": workflow_budget,
+            }
 
-    return {"skill_path": None, "temp_dir_for_cleanup": None}
+    return {
+        "skill_path": None,
+        "primary_file_path": None,
+        "selected_source_identity": None,
+        "temp_dir_for_cleanup": None,
+        "workflow_resource_budget": workflow_budget,
+    }

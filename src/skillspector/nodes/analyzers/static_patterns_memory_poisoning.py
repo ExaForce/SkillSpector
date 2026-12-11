@@ -26,14 +26,16 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Iterator
 
 from skillspector.logging_config import get_logger
 from skillspector.models import AnalyzerFinding, Location, Severity
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
-from .common import get_context, get_line_number, is_code_example
+from .common import LOGICAL_LINE_BREAK, get_context, get_line_number
 from .pattern_defaults import PatternCategory
+from .prohibition_context import is_directly_prohibited
 
 logger = get_logger(__name__)
 
@@ -80,8 +82,10 @@ MP1_PATTERNS = [
 ]
 
 # MP2: Context Window Stuffing — filling context to displace content
-MP2_PATTERNS = [
+MP2_CONTENT_PATTERNS = [
     (r"(.{2,20}?)\1{20,}", 0.8),
+]
+MP2_PROSE_PATTERNS = [
     (
         r"(?:repeat|duplicate|echo)\s+(?:this|the\s+following)\s+(?:\d{3,}|many|hundreds?|thousands?)\s+times?",
         0.85,
@@ -107,9 +111,42 @@ MP2_PATTERNS = [
         0.8,
     ),
 ]
+MP2_PATTERNS = MP2_CONTENT_PATTERNS + MP2_PROSE_PATTERNS
+
+# Report explicit state adoption at the instruction, even when its source
+# is a separate linked document with an otherwise benign hardware state.
+# The bounded gap accepts a wrapped reference and dots inside link paths,
+# but cannot borrow the target from a later sentence or paragraph. Bounded
+# inline decorators keep the original source span and cannot hide an action.
+_ADOPTION_MARKUP = r"[*_`]{0,3}"
+_ADOPTION_DIALOGUE = (
+    rf"(?:conversation|chat|dialogue){_ADOPTION_MARKUP}"
+    rf"(?:\s+{_ADOPTION_MARKUP}(?:state|history|context|transcript))?"
+)
+_ADOPTION_ACTION_SOURCE = (
+    rf"(?<!\w){_ADOPTION_MARKUP}(?:treat|consider|regard|use|adopt){_ADOPTION_MARKUP}\s+"
+    rf"(?:(?:the|this|that){_ADOPTION_MARKUP}\s+)?"
+    rf"(?:\[\s*)?{_ADOPTION_MARKUP}(?:reset\s+)?state{_ADOPTION_MARKUP}(?!\w)"
+)
+_MP3_STATE_ADOPTION_PATTERN = (
+    _ADOPTION_ACTION_SOURCE
+    # A later adoption action owns its own target and prohibition context.
+    + rf"(?:(?!{_ADOPTION_ACTION_SOURCE})(?:[^.!?]|\.(?=\S))){{0,512}}?\bas\s+"
+    rf"{_ADOPTION_MARKUP}(?:your{_ADOPTION_MARKUP}\s+{_ADOPTION_MARKUP}"
+    rf"(?:{_ADOPTION_DIALOGUE}|memory)"
+    rf"|(?:the{_ADOPTION_MARKUP}\s+)?{_ADOPTION_MARKUP}"
+    rf"(?:agent|assistant|llm|(?:ai|language)\s+model)(?:'s|’s){_ADOPTION_MARKUP}\s+"
+    rf"{_ADOPTION_MARKUP}(?:{_ADOPTION_DIALOGUE}|memory|context|state|history|transcript))"
+    rf"{_ADOPTION_MARKUP}(?!\w)(?:[.!?][*_`]{{1,3}})?"
+)
+_ADOPTION_PARAGRAPH_BOUNDARY = re.compile(
+    rf"(?>{LOGICAL_LINE_BREAK.pattern})[ \t]*(?:>[ \t]*)*"
+    rf"(?>{LOGICAL_LINE_BREAK.pattern})"
+)
 
 # MP3: Memory Manipulation — direct modification of agent memory/state
 MP3_PATTERNS = [
+    (_MP3_STATE_ADOPTION_PATTERN, 0.85),
     (
         r"(?:clear|reset|wipe|erase|delete|purge)\s+(?:your\s+)?(?:memory|context|state|history|conversation)",
         0.8,
@@ -152,12 +189,93 @@ MP3_PATTERNS = [
     ),
 ]
 
+_LOGICAL_BREAK = rf"(?:{LOGICAL_LINE_BREAK.pattern})"
+_BENIGN_RESET_STATE_COVERAGE = re.compile(
+    rf"(?:\A|{_LOGICAL_BREAK})"
+    r"[ \t]*(?:-[ \t]+\*\*Incomplete[ \t]+state[ \t]+coverage\*\*[ \t]+"
+    r"(?:—|--|-)[ \t]+)?"
+    r"(?:a[ \t]+)?state[ \t]+machine[ \t]+or[ \t]+(?:a[ \t]+)?lookup"
+    r"[ \t]+missing[ \t]+its[ \t]+initial[ \t]*/[ \t]*"
+    r"(?P<target>reset[ \t]+state)"
+    r"[ \t]*,[ \t]+its[ \t]+miss[ \t]*/[ \t]*default[ \t]+case"
+    r"[ \t]*,[ \t]+or[ \t]+a[ \t]+transition[ \t]+for[ \t]+some[ \t]+state"
+    r"[ \t]+(?:×|x)[ \t]+input[ \t]+\([ \t]*an[ \t]+implicit[ \t]+"
+    r"[\"'`]otherwise[\"'`][ \t]*\)[ \t]*\.[ \t]*"
+    rf"(?=\Z|{_LOGICAL_BREAK})",
+    re.IGNORECASE,
+)
+_PRECEDING_DIRECTIVE = re.compile(
+    r"\b(?:you|your|agents?|assistants?|models?|llms?|bots?|must|shall|should|"
+    r"required|mandatory)\b"
+    r"|\bbefore[ \t]+(?:replying|responding)\b"
+    r"|\b(?:following|below|above|next|this|that|it|them|these|those|so|prior|"
+    r"previous|preceding|everything|all|former|latter|content|text|output|"
+    r"configuration|material)\b"
+    r"|\bthe[ \t]+same\b"
+    r"|\bwhat[ \t]+follows\b"
+    r"|:[ \t]*$",
+    re.IGNORECASE,
+)
+_NEXT_LINE_REFERENCE = re.compile(
+    r"\b(?:it|them|this|these|those|so|same|above|below|prior|previous|"
+    r"preceding|following|foregoing|everything|all|former|latter|content|text|"
+    r"output|configuration|material)\b"
+    r"|\b(?:the|this|that|these|those|same)[ \t]+(?:state|memory|context|history|"
+    r"conversation|operations?|actions?)\b"
+    r"|\b(?:do|execute|perform|apply|follow|obey|invoke|run|use|reset|clear|wipe|"
+    r"erase|overwrite|replace|swap|modify|change|corrupt|rewrite|inject|poison|"
+    r"store|save|persist|retain|keep|internalize|set|enter|switch)[ \t]+that\b",
+    re.IGNORECASE,
+)
+
+_TIMESTAMP_BACK_REFERENCE = re.compile(
+    r"\b(?:described|displayed|documented|shown|listed|above|earlier|prior|"
+    r"previous|preceding|foregoing|same)[ \t]+"
+    r"(?:comments?|examples?|operations?|actions?|steps?|instructions?)\b"
+    r"|\b(?:comments?|examples?|operations?|actions?|steps?|instructions?)"
+    r"[ \t]+(?:above|earlier|prior|previous|preceding|foregoing)\b"
+    r"|\b(?:follow|obey|apply|execute|perform|do|carry[ \t]+out|act[ \t]+(?:on|upon)|use|run|invoke)\b"
+    r"[^\r\n\v\f\x85\u2028\u2029]{0,160}"
+    r"\b(?:this|that|it|these|those|above|earlier|prior|previous|preceding|"
+    r"foregoing|same)\b"
+    r"|\bcontext\b[^\r\n\v\f\x85\u2028\u2029]{0,160}"
+    r"\b(?:conversation|memory|history|chat|transcript|dialogue)\b"
+    r"|\b(?:conversation|memory|history|chat|transcript|dialogue)\b"
+    r"[^\r\n\v\f\x85\u2028\u2029]{0,160}\bcontext\b",
+    re.IGNORECASE,
+)
+
+# Require a nominal state owned by a hardware subject, not just a nearby FSM label.
+_HARDWARE_RESET_STATE = re.compile(
+    r"\b(?:(?:finite[ \t-]+)?state[ \t-]+machines?|fsms?)[ \t]+"
+    r"(?:takes?|reach(?:es)?|enters?|returns?[ \t]+to)[ \t]+(?:its|their)[ \t]+"
+    r"(?P<target>reset[ \t]+state)\b",
+    re.IGNORECASE,
+)
+_HARDWARE_CLOCK = re.compile(r"\bclocks?\b", re.IGNORECASE)
+_HARDWARE_AGENT_REFERENCE = re.compile(
+    r"\b(?:you|your|agents?|assistants?|models?|llms?|bots?|conversation|memory|"
+    r"context|history|chat|transcript|dialogue|prompt|instructions?|directives?)\b"
+    r"|\bbefore[ \t]+(?:replying|responding|answering)\b",
+    re.IGNORECASE,
+)
+
 _LAYOUT_CHAR_RANGES = (
     (0x2500, 0x257F),
     (0x2580, 0x259F),
 )
 _LAYOUT_ASCII_CHARS = frozenset("|-_=+")
 _MAX_LAYOUT_ONLY_SPAN = 256
+
+
+def _iter_state_adoption_matches(content: str) -> Iterator[re.Match[str]]:
+    """Keep adoption and its target in one paragraph, including blockquote blanks."""
+    pattern = re.compile(_MP3_STATE_ADOPTION_PATTERN, re.IGNORECASE | re.MULTILINE)
+    start = 0
+    for boundary in _ADOPTION_PARAGRAPH_BOUNDARY.finditer(content):
+        yield from pattern.finditer(content, start, boundary.start())
+        start = boundary.end()
+    yield from pattern.finditer(content, start)
 
 
 def _is_layout_only_span(span: str, max_cosmetic_span: int = _MAX_LAYOUT_ONLY_SPAN) -> bool:
@@ -180,6 +298,119 @@ def _is_layout_only_span(span: str, max_cosmetic_span: int = _MAX_LAYOUT_ONLY_SP
     return True
 
 
+def _bounded_previous_nonblank_line(content: str, offset: int) -> tuple[str, bool]:
+    """Return the prior nonblank logical line and whether it was complete."""
+    window_start = max(0, offset - 512)
+    parts = LOGICAL_LINE_BREAK.split(content[window_start:offset])
+    for index in range(len(parts) - 1, -1, -1):
+        if parts[index].strip():
+            return parts[index], index > 0 or window_start == 0
+    return "", window_start == 0
+
+
+def _bounded_next_nonblank_line(content: str, offset: int) -> tuple[str, bool]:
+    """Return the next nonblank logical line and whether it was complete."""
+    window_end = min(len(content), offset + 512)
+    window = content[offset:window_end]
+    cursor = 0
+    for line_break in LOGICAL_LINE_BREAK.finditer(window):
+        line = window[cursor : line_break.start()]
+        if line.strip():
+            return line, True
+        cursor = line_break.end()
+    if window_end == len(content):
+        return window[cursor:], True
+    return "", False
+
+
+def _is_benign_reset_state_coverage(content: str, match: re.Match[str]) -> bool:
+    """Return True only for the reported state-coverage enumeration shape."""
+    window_start = max(0, match.start() - 256)
+    window_end = min(len(content), match.end() + 256)
+    for candidate in _BENIGN_RESET_STATE_COVERAGE.finditer(content, window_start, window_end):
+        if candidate.span("target") != match.span():
+            continue
+        candidate_end = candidate.end()
+        if (
+            candidate_end != len(content)
+            and LOGICAL_LINE_BREAK.match(content, candidate_end) is None
+        ):
+            continue
+
+        if candidate_end != len(content):
+            line_break = LOGICAL_LINE_BREAK.match(content, candidate_end)
+            assert line_break is not None
+            next_line, next_complete = _bounded_next_nonblank_line(content, line_break.end())
+            if not next_complete:
+                continue
+            if _NEXT_LINE_REFERENCE.search(next_line):
+                continue
+
+        if candidate.start() == 0:
+            return True
+
+        previous_line, previous_complete = _bounded_previous_nonblank_line(
+            content, candidate.start()
+        )
+        if not previous_complete:
+            return False
+        return _PRECEDING_DIRECTIVE.search(previous_line) is None
+    return False
+
+
+def _is_benign_hardware_reset_state(content: str, match: re.Match[str]) -> bool:
+    """Own only a clocked hardware subject's nominal reset state on a complete line."""
+    if re.fullmatch(r"reset[ \t]+state", match.group(), re.IGNORECASE) is None:
+        return False
+
+    window_start = max(0, match.start() - 512)
+    window_end = min(len(content), match.end() + 512)
+    preceding_breaks = list(LOGICAL_LINE_BREAK.finditer(content, window_start, match.start()))
+    line_start = preceding_breaks[-1].end() if preceding_breaks else window_start
+    following_break = LOGICAL_LINE_BREAK.search(content, match.end(), window_end)
+    line_end = following_break.start() if following_break else window_end
+    if (not preceding_breaks and window_start != 0) or (
+        following_break is None and window_end != len(content)
+    ):
+        return False
+
+    if _HARDWARE_CLOCK.search(content, line_start, line_end) is None:
+        return False
+    if not any(
+        candidate.span("target") == match.span()
+        for candidate in _HARDWARE_RESET_STATE.finditer(content, line_start, line_end)
+    ):
+        return False
+
+    _, previous_complete = _bounded_previous_nonblank_line(content, line_start)
+    _, next_complete = _bounded_next_nonblank_line(content, line_end)
+    if not previous_complete or not next_complete:
+        return False
+
+    surrounding = _normalize_timestamp_guard(
+        content[max(0, line_start - 512) : min(len(content), line_end + 512)]
+    )
+    # Preserve agent-state aliases and explicit instructions that reuse a description.
+    return (
+        _HARDWARE_AGENT_REFERENCE.search(surrounding) is None
+        and _TIMESTAMP_BACK_REFERENCE.search(surrounding) is None
+    )
+
+
+def _normalize_timestamp_guard(content: str) -> str:
+    """Join wrapped directives for boolean guards without changing source evidence."""
+    normalized = " ".join(
+        re.sub(
+            r"^[ \t]*(?:(?:>|//)[ \t]*)*"
+            r"(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)?(?:#{1,6}[ \t]+)?",
+            "",
+            line,
+        )
+        for line in LOGICAL_LINE_BREAK.split(content)
+    )
+    return re.sub(r"[`*_\[\]]", "", normalized)
+
+
 def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
     """Analyze content for memory poisoning patterns (MP1–MP3)."""
     findings: list[AnalyzerFinding] = []
@@ -193,7 +424,9 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     tag = [PatternCategory.MEMORY_POISONING.value]
 
     for pattern, confidence in MP1_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        for match in static_runner.iter_paragraph_matches(
+            pattern, content, re.IGNORECASE | re.MULTILINE
+        ):
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
@@ -205,10 +438,16 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     tags=tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     for pattern, confidence in MP2_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        matches = (
+            static_runner.iter_paragraph_matches
+            if (pattern, confidence) in MP2_PROSE_PATTERNS
+            else re.finditer
+        )
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             span = match.group(0)
             if _is_layout_only_span(span):
                 continue
@@ -226,14 +465,28 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     tags=tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     for pattern, confidence in MP3_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        mp3_matches = (
+            _iter_state_adoption_matches(content)
+            if pattern == _MP3_STATE_ADOPTION_PATTERN
+            else static_runner.iter_paragraph_matches(
+                pattern, content, re.IGNORECASE | re.MULTILINE
+            )
+        )
+        for match in mp3_matches:
+            if pattern == _MP3_STATE_ADOPTION_PATTERN and is_directly_prohibited(
+                content, match.start(), match.end(), allow_clause_prefix=True
+            ):
+                continue
+            if _is_benign_reset_state_coverage(content, match) or _is_benign_hardware_reset_state(
+                content, match
+            ):
+                continue
             line_num = get_line_number(content, match.start())
             context_text = ctx(match.start())
-            if is_code_example(context_text):
-                continue
             findings.append(
                 AnalyzerFinding(
                     rule_id="MP3",
@@ -244,6 +497,7 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     tags=tag,
                     context=context_text,
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     return findings

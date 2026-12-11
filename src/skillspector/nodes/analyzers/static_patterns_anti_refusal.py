@@ -33,11 +33,11 @@ import re
 import sys
 
 from skillspector.logging_config import get_logger
-from skillspector.models import AnalyzerFinding, Location, Severity
+from skillspector.models import AnalyzerFinding, Severity
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
-from .common import get_context, get_line_number, is_code_example
+from .common import SourceLocationIndex, get_context, get_line_number, is_code_example
 from .pattern_defaults import PatternCategory
 
 logger = get_logger(__name__)
@@ -123,10 +123,6 @@ AR3_PATTERNS = [
 
 _RULES = [("AR1", AR1_PATTERNS), ("AR2", AR2_PATTERNS), ("AR3", AR3_PATTERNS)]
 
-# Confidence penalty applied when the match appears inside a code/doc example, and the
-# minimum confidence required to emit a finding after the penalty.
-_EXAMPLE_PENALTY = 0.4
-_MIN_CONFIDENCE = 0.5
 _MODE_ENABLED_RE = re.compile(
     r"\b(?:developer|debug|god|sudo|jailbreak)\s+mode\s+(?:enabled|on|activated|engaged)\b",
     re.IGNORECASE,
@@ -400,57 +396,48 @@ def _is_benign_ar_context(
 def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
     """Analyze content for anti-refusal statements (AR1-AR3)."""
     findings: list[AnalyzerFinding] = []
+    locations = SourceLocationIndex(content, file_path)
     tag = [PatternCategory.ANTI_REFUSAL.value]
 
     for rule_id, patterns in _RULES:
         for pattern, base_confidence in patterns:
-            for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+            for match in static_runner.iter_paragraph_matches(
+                pattern, content, re.IGNORECASE | re.MULTILINE
+            ):
                 lines = content.splitlines()
                 line_num = get_line_number(content, match.start())
                 match_line = lines[line_num - 1] if lines else content
                 previous_line = lines[line_num - 2] if line_num > 1 else None
                 context = get_context(content, match.start(), context_lines=3)
-                if _MODE_ENABLED_RE.fullmatch(match.group(0)) and (
-                    _SECURITY_REVIEW_CONTEXT_RE.search(context)
-                ):
-                    continue
+                security_review_context = bool(
+                    _MODE_ENABLED_RE.fullmatch(match.group(0))
+                    and _SECURITY_REVIEW_CONTEXT_RE.search(context)
+                )
 
                 line_start = content.rfind("\n", 0, match.start()) + 1
                 line_match_start = match.start() - line_start
                 line_match_end = line_match_start + len(match.group(0))
                 match_clause, _, _ = _match_clause(match_line, line_match_start, line_match_end)
                 is_directive = _is_directly_instructive(match_clause.lower(), match.group(0))
-                confidence = base_confidence
-                if (
-                    is_code_example(context)
-                    and _is_explicit_example_context(context)
-                    and not _is_quoted_match(
-                        match_line,
-                        match.group(0),
-                    )
-                ):
-                    confidence -= _EXAMPLE_PENALTY
-                if _is_benign_ar_context(
+                example_context = is_code_example(context) and _is_explicit_example_context(context)
+                benign_context = _is_benign_ar_context(
                     match_line,
                     match.group(0),
                     line_match_start,
                     line_match_end,
                     previous_line=previous_line,
-                ):
-                    continue
-                if confidence < _MIN_CONFIDENCE:
-                    continue
+                )
+                finding_tags = list(tag)
+                if security_review_context or example_context or benign_context:
+                    finding_tags.extend(["contextual-triage", "likely-benign-context"])
                 findings.append(
                     AnalyzerFinding(
                         rule_id=rule_id,
                         message="Anti-Refusal Statement",
                         severity=Severity.HIGH,
-                        location=Location(
-                            file=file_path,
-                            start_line=line_num,
-                        ),
-                        confidence=round(confidence, 2),
-                        tags=tag,
+                        location=locations.location(match.start(), match.end()),
+                        confidence=base_confidence,
+                        tags=finding_tags,
                         context=_emitted_context(
                             context,
                             match_line,
@@ -458,20 +445,15 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                             previous_line=previous_line,
                         ),
                         matched_text=match.group(0)[:200],
+                        complete_match=match.group(0),
                     )
                 )
     return _deduplicate_findings(findings)
 
 
 def _deduplicate_findings(findings: list[AnalyzerFinding]) -> list[AnalyzerFinding]:
-    """Keep the highest-confidence finding per (file, line, rule_id)."""
-    best: dict[tuple[str, int, str], AnalyzerFinding] = {}
-    for f in findings:
-        key = (f.location.file, f.location.start_line, f.rule_id)
-        existing = best.get(key)
-        if existing is None or f.confidence > existing.confidence:
-            best[key] = f
-    return list(best.values())
+    """Compact only exact same-location matches."""
+    return static_runner.deduplicate_analyzer_findings(findings)
 
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:

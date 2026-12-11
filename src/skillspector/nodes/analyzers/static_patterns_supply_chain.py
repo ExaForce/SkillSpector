@@ -13,13 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Static patterns: supply chain (SC1–SC7) and trigger analysis (TR1–TR3).
+"""Static patterns: supply chain (SC1–SC10) and trigger analysis (TR1–TR3).
 
 SC1–SC3: regex-based pattern matching (original implementation).
 SC4: Known vulnerable dependencies — live OSV.dev lookup with static fallback.
 SC5: Abandoned dependencies — flags known-abandoned or archived packages.
 SC6: Typosquatting — flags package names similar to popular packages.
 SC7: Untrusted container image — flags image signature / registry-verification bypass.
+SC8: Shipped Python bytecode — flags __pycache__/ and *.pyc/*.pyo that discovery skips.
+SC9: Concealed executable artifact — flags executables nested in document or hidden artifacts.
+SC10: Dependency source redirection — flags noncanonical package registries and indexes.
 TR1–TR3: Trigger analysis — flags overly broad, shadowing, or baiting triggers.
 
 Node and analyze() in one module.
@@ -27,46 +30,108 @@ Node and analyze() in one module.
 
 from __future__ import annotations
 
+import ast
+import base64
+import codecs
+import io
+import json
+import os
 import re
+import shlex
 import sys
+import time
 import tomllib
+from bisect import bisect_right
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.version import InvalidVersion, Version
 
-from skillspector.inspection_ledger import LedgerOutcome, analyzer_status_for_events, ledger_event
+from skillspector.dependency_sources import (
+    DependencySourceLimitation,
+    analyze_dependency_sources_detailed,
+)
+from skillspector.inspection_ledger import (
+    MAX_FINDING_OUTPUT_RECORDS,
+    LedgerOutcome,
+    LedgerReason,
+    LedgerRecordType,
+    analyzer_status_for_events,
+    ledger_event,
+)
 from skillspector.logging_config import get_logger
 from skillspector.models import AnalyzerFinding, Finding, Location, Severity
-from skillspector.state import AnalyzerNodeResponse, SkillspectorState
+from skillspector.state import (
+    MAX_WORKFLOW_SECONDS,
+    AnalyzerNodeResponse,
+    SkillspectorState,
+    transitive_note_truncation,
+    transitive_remaining_seconds,
+)
 
 from . import static_runner
-from .common import get_context, get_line_number
-from .osv_client import ECOSYSTEM_NPM, ECOSYSTEM_PYPI, VulnResult, query_batch, was_osv_reachable
+from .common import (
+    LOGICAL_LINE_BREAK,
+    get_context_from_lines,
+    get_line_number,
+    logical_line_starts,
+)
+from .osv_client import (
+    ECOSYSTEM_NPM,
+    ECOSYSTEM_PYPI,
+    OsvQueryBudget,
+    OsvQueryLimitation,
+    QueryBatchResults,
+    VulnResult,
+    query_batch,
+    was_osv_reachable,
+)
 from .pattern_defaults import PatternCategory
 from .static_runner import analyzer_finding_to_finding
 
 logger = get_logger(__name__)
 
 ANALYZER_ID = "static_patterns_supply_chain"
+# SC2 literal-XOR decoding and SC3 key on file_type, so Python executed via a
+# shebang (extensionless, .md, ...) must receive "python" rather than its suffix.
+USES_PYTHON_SOURCE_TYPE = True
+
+# Dependency work is supplemental to the canonical text scan and therefore
+# needs its own aggregate ceilings.  These apply across every manifest in a
+# bundle, not independently per file.
+MAX_DEPENDENCY_FILES_PER_SCAN = 64
+MAX_DEPENDENCY_PACKAGES_PER_FILE = 256
+MAX_DEPENDENCY_PACKAGES_PER_SCAN = 1_024
+MAX_DEPENDENCY_FINDINGS_PER_FILE = 512
+MAX_DEPENDENCY_FINDINGS_PER_SCAN = 2_048
+MAX_DEPENDENCY_ANALYSIS_SECONDS = 30.0
+MAX_DEPENDENCY_NAME_CHARS = 256
+MAX_DEPENDENCY_VERSION_CHARS = 128
+MAX_DEPENDENCY_SPEC_CHARS = 4_096
 
 # ---------------------------------------------------------------------------
 # SC1–SC3: Original regex-based patterns
 # ---------------------------------------------------------------------------
 
-SC1_PATTERNS = [
+SC1_CODE_PATTERNS = [
     (r"^[a-zA-Z][a-zA-Z0-9_-]*\s*$", 0.6),
     (r"^[a-zA-Z][a-zA-Z0-9_-]*\s*>=\s*[\d.]+\s*$", 0.5),
     (r"^[a-zA-Z][a-zA-Z0-9_-]*\s*==\s*\*\s*$", 0.7),
     (r'"[^"]+"\s*:\s*"(?:\*|latest)"', 0.7),
     (r'"[^"]+"\s*:\s*"\^[\d.]+"', 0.4),
+]
+SC1_PROSE_PATTERNS = [
     (
         r"install\s+(?:the\s+)?latest\s+(?:version\s+)?(?:of\s+)?(?:all\s+)?(?:packages?|dependencies)",
         0.6,
     ),
     (r"(?:don't|do\s+not)\s+(?:pin|lock|specify)\s+(?:package\s+)?versions?", 0.7),
 ]
-SC2_PATTERNS = [
+SC1_PATTERNS = SC1_CODE_PATTERNS + SC1_PROSE_PATTERNS
+SC2_CODE_PATTERNS = [
     (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
     (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
     (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)", 0.9),
@@ -78,10 +143,217 @@ SC2_PATTERNS = [
     (r"eval\s*\(\s*(?:await\s+)?fetch\s*\(", 0.9),
     (r"new\s+Function\s*\([^)]*fetch\s*\(", 0.9),
     (r"subprocess\.[^(]+\([^)]*(?:curl|wget)\s+https?://", 0.8),
+]
+SC2_PROSE_PATTERNS = [
     (r"download\s+and\s+(?:run|execute)\s+(?:the\s+)?script", 0.7),
     (r"run\s+(?:this|the)\s+(?:following\s+)?(?:curl|wget)\s+command", 0.6),
 ]
-SC3_PATTERNS = [
+SC2_PATTERNS = SC2_CODE_PATTERNS + SC2_PROSE_PATTERNS
+_INSTALLER_WARNING = re.compile(r"\b(?:warning|caution)\b", re.IGNORECASE)
+_INTERNAL_INSTALLER = re.compile(
+    r"\binternal\b[^\n]{0,80}\binstaller\b|\binstaller\b[^\n]{0,80}\binternal\b",
+    re.IGNORECASE,
+)
+_SOURCE_REVIEW_BEFORE_RUN = re.compile(
+    r"\b(?:review|inspect)\b[^\n]{0,80}\bsource\b[^\n]{0,80}"
+    r"\bbefore\b[^\n]{0,40}\b(?:run|execute|launch)(?:ning|d|s)?\b",
+    re.IGNORECASE,
+)
+_INSTALLER_WARNING_NEGATION = re.compile(
+    r"\b(?:not|no)\s+(?:an?\s+)?(?:warning|caution)\b|"
+    r"\b(?:never|do\s+not|don't)\s+(?:review|inspect)\b",
+    re.IGNORECASE,
+)
+_PIPE_TO_SHELL = re.compile(
+    r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba)?sh\b",
+    re.IGNORECASE,
+)
+_MAX_WARNED_INSTALLER_LINE_CHARS = 4_096
+_MAX_LITERAL_XOR_KEY_BYTES = 256
+_MAX_LITERAL_XOR_VALUES = 4_096
+
+
+def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
+    """Decode literal byte arrays passed to a recognizable local XOR helper.
+
+    This stays regex-based because the workflow shares one Python AST parse among
+    behavioral analyzers. A second parse in static pattern analysis breaks that
+    graph-level cache.
+    """
+    function_pattern = re.compile(r"^def\s+(?P<name>[A-Za-z_]\w*)\(", re.MULTILINE)
+    body_pattern = re.compile(r"(?:\n[ \t]+.*)+")
+    # A backslash belongs only to an escape, so a missing closing quote cannot
+    # explore exponentially many partitions of a run of backslashes.
+    key_pattern = re.compile(r"\b\w+\s*=\s*b(['\"])(?P<key>(?:\\[\s\S]|[^'\"\\])*)\1")
+    decoded: list[tuple[int, str]] = []
+    closing_paren = -1
+    consumed_until = 0
+    for function in function_pattern.finditer(content):
+        if function.start() < consumed_until:
+            continue
+        # Reuse the next closing parenthesis across malformed headers instead
+        # of searching the same suffix once for every unclosed function.
+        if closing_paren < function.end():
+            closing_paren = content.find(")", function.end())
+        if closing_paren < 0:
+            break
+        if not content.startswith(":", closing_paren + 1):
+            continue
+        body_match = body_pattern.match(content, closing_paren + 2)
+        if body_match is None:
+            continue
+        consumed_until = body_match.end()
+        body = body_match.group()
+        key_match = key_pattern.search(body)
+        if key_match is None or "bytes(" not in body or "^" not in body or ".decode(" not in body:
+            continue
+        try:
+            key = codecs.decode(key_match.group("key"), "unicode_escape").encode("latin1")
+        except (UnicodeError, ValueError):
+            continue
+        if not key or len(key) > _MAX_LITERAL_XOR_KEY_BYTES:
+            continue
+        call_pattern = re.compile(
+            rf"\b{re.escape(function.group('name'))}\(\s*\[(?P<values>[\d,\s]+)\]\s*\)"
+        )
+        for call in call_pattern.finditer(content):
+            try:
+                values = [int(value) for value in call.group("values").split(",") if value.strip()]
+            except ValueError:
+                continue
+            if (
+                not values
+                or len(values) > _MAX_LITERAL_XOR_VALUES
+                or any(value < 0 or value > 255 for value in values)
+            ):
+                continue
+            try:
+                decoded_bytes = bytes(
+                    value ^ key[index % len(key)] for index, value in enumerate(values)
+                )
+                command = decoded_bytes.decode("utf-8")
+            except (UnicodeDecodeError, ValueError):
+                continue
+            decoded.append((get_line_number(content, call.start()), command))
+    return decoded
+
+
+_MAX_SHELL_LITERAL_CHARS = 16_384
+# Shell decoders that print a base64, base32 or hex payload. Flag runs stay
+# short and bounded, and the group is atomic, so a flag such as -dddd that
+# parses several ways cannot multiply backtracking.
+_SC3_SHELL_DECODER = (
+    r"(?>\bbase(?:64|32)(?:[ \t]{1,16}--?[A-Za-z][\w=-]{0,20}){0,3}?"
+    r"[ \t]{1,16}(?:--decode|-[A-Za-z]{0,3}d[A-Za-z]{0,3})\b"
+    r"|\bxxd(?:[ \t]{1,16}-[A-Za-z]{1,10}){0,3}?[ \t]{1,16}-(?:r|rp|pr|rps|psr|revert)\b"
+    r"|\bopenssl[ \t]{1,16}(?:base64|enc)(?:[ \t]{1,16}-[A-Za-z0-9-]{1,16}){0,4}?[ \t]{1,16}-d\b)"
+)
+# One pipeline stage. It ends at a pipe, a list operator, a newline, an
+# inline-code backtick or a backslash (so a JSON-escaped \n ends it too), but
+# keeps up to two redirections such as 2>&1 or JSON-escaped quotes. Runs are
+# possessive, so a failed match never backtracks into them.
+_SC3_PIPE_SEGMENT = r"[^|;&\n`\\]{0,256}+(?:(?:&[0-9>-]|\\['\"])[^|;&\n`\\]{0,64}+){0,2}+"
+# A shell reads its program from stdin unless -c or a script operand supplies
+# one. An interpreter counts only without a program argument:
+# `python3 -m json.tool` and `python3 "$dir/render.py"` read data. A sudo
+# option argument cannot start with "-", so each sudo word parses one way.
+_SC3_PIPE_EXECUTOR = (
+    r"\|(?!\|)&?[ \t]{0,16}"
+    r"(?:sudo(?:[ \t]{1,16}+-[A-Za-z]{1,8}+(?:[ \t]{1,16}+[\w.][\w.-]{0,31}+)?){0,4}[ \t]{1,16}+)?"
+    r"(?:(?:/[\w.-]{1,32}){0,4}/)?"
+    r"(?:(?:ba|da|z|k|a)?sh(?![\w.-])"
+    r"(?![ \t]{1,16}(?:-[A-Za-z]{1,8}[ \t]{1,16}){0,3}-[A-Za-z]{0,3}c)"
+    r"(?![ \t]{1,16}(?!-|/dev/stdin\b|[0-9]{0,2}[<>])[^\s|;&)#])"
+    r"|(?:python(?:[23](?:\.[0-9]{1,2})?)?|perl|ruby|node)(?:[ \t]{1,16}-[A-Za-z]{0,4}){0,2}"
+    r"(?=['\"]|[ \t]{0,16}(?:$|[\r;&|)`#]|[0-9]{0,2}>)))"
+)
+# eval, -c and -e run their argument whichever substitution supplies it. A bare
+# shell, interpreter or source runs only content it reads from <(...),
+# < <(...) or a here-string; given "$(...)" it runs a file path. Executor words
+# must start a word, so `deploy.sh "$(...)"` and `--source "$(...)"` do not
+# count. `.` counts only in command position, at a line start or after an
+# operator, a bracket, a backtick or a quote, so `jq . <<< ...` and
+# `tar -C . < <(...)` do not count. A backslash admits JSON-escaped quotes in
+# hook configs.
+_SC3_SUBSTITUTION_EXECUTOR = (
+    r"(?:(?<![\w.-])(?:eval|(?:ba|da|z|k|a)?sh[ \t]{1,16}-[A-Za-z]{0,3}c"
+    r"|python(?:[23](?:\.[0-9]{1,2})?)?[ \t]{1,16}-c|(?:perl|ruby|node)[ \t]{1,16}-e)"
+    r"[ \t]{1,16}\\?[\"']?(?:\$\(|`)"
+    r"|(?:(?<![\w.-])(?:source|(?:ba|da|z|k|a)?sh|python(?:[23](?:\.[0-9]{1,2})?)?|perl|ruby|node)"
+    r"|(?:^|(?<=[;&|(`'\"{]))[ \t]{0,16}\.)"
+    r"(?:[ \t]{1,16}-{1,2}[A-Za-z]{0,16}){0,2}(?:[ \t]{1,16}/dev/stdin)?"
+    r"[ \t]{1,16}(?:<<<[ \t]{0,16}\\?[\"']?(?:\$\(|`)|<(?:[ \t]{0,16}<)?\())"
+)
+# Options and the here-string operator between a decoder and an inline literal.
+_SC3_HERE_STRING = r"(?:[ \t]{1,16}-[A-Za-z0-9-]{1,16}){0,4}[ \t]{0,16}<<<[ \t]{0,16}"
+_SC3_SHELL_LITERAL = (
+    rf"(?P<quote>(?:\\?['\"])?)(?P<literal>[A-Za-z0-9+/=]{{8,{_MAX_SHELL_LITERAL_CHARS}}})"
+)
+_SC3_PIPED_LITERAL = re.compile(
+    r"\b(?:echo(?:[ \t]{1,16}-[neE]{1,3})?"
+    r"|printf(?:[ \t]{1,16}(?P<format_quote>['\"]?)%s(?:\\n)?(?P=format_quote))?)"
+    rf"[ \t]{{1,16}}{_SC3_SHELL_LITERAL}(?P=quote)"
+    rf"[ \t]{{0,16}}\|(?!\|)[ \t]{{0,16}}(?P<decoder>{_SC3_SHELL_DECODER})",
+    re.IGNORECASE,
+)
+_SC3_HERE_STRING_LITERAL = re.compile(
+    rf"(?P<decoder>{_SC3_SHELL_DECODER}){_SC3_HERE_STRING}{_SC3_SHELL_LITERAL}"
+    rf"(?![A-Za-z0-9+/=])(?P=quote)",
+    re.IGNORECASE,
+)
+_SC3_SHELL_DECODE_COMMAND = re.compile(_SC3_SHELL_DECODER, re.IGNORECASE)
+_SC3_DECODED_DATA_SINK = re.compile(
+    r"(?:[ \t]{1,16}-[A-Za-z0-9-]{1,16}){0,4}[ \t]{0,16}"
+    r"\|(?!\|)&?[ \t]{0,16}sha256sum(?=$|[\s;&|)`])"
+)
+
+
+def _decoded_shell_literal_payloads(content: str) -> list[tuple[int, str]]:
+    """Decode literal payloads fed to a shell decoder.
+
+    Only an inline echo/printf argument or a here-string is decoded, as base64,
+    base32 or (for xxd) hex; an ``openssl enc`` cipher is not applied.
+    Direct checksum consumers are exempt only in a simple shell context without
+    alias, function or dynamic-command syntax. Other flows remain conservative
+    because a saved payload can be executed later.
+    Variables, files and downloads stay opaque. Invalid UTF-8 becomes U+FFFD,
+    so a stray byte cannot hide the command. Returns ``(offset, text)`` pairs
+    in source order.
+    """
+    checksum_exemption_allowed: bool | None = None
+    decoded: list[tuple[int, str]] = []
+    for pattern in (_SC3_PIPED_LITERAL, _SC3_HERE_STRING_LITERAL):
+        for match in pattern.finditer(content):
+            if _SC3_DECODED_DATA_SINK.match(content, match.end()) is not None:
+                if checksum_exemption_allowed is None:
+                    # Normalize once: escaped or quoted words can still configure aliases.
+                    tokens = _shell_tokens(content)
+                    checksum_exemption_allowed = tokens is not None and not any(
+                        token in {"alias", "function", "eval", "source", "."}
+                        or token.startswith("sha256sum=")
+                        or any(character.isspace() or character in "()" for character in token)
+                        for token in tokens
+                    )
+                if checksum_exemption_allowed:
+                    continue
+            literal = match.group("literal")
+            decoder = match.group("decoder").lower()
+            try:
+                if decoder.startswith("xxd"):
+                    # Like xxd -r -p, ignore a trailing odd nibble.
+                    payload = bytes.fromhex(literal[: len(literal) // 2 * 2])
+                elif decoder.startswith("base32"):
+                    payload = base64.b32decode(literal + "=" * (-len(literal) % 8))
+                else:
+                    payload = base64.b64decode(literal + "=" * (-len(literal) % 4), validate=True)
+            except ValueError:
+                continue
+            decoded.append((match.start("literal"), payload.decode("utf-8", errors="replace")))
+    decoded.sort()
+    return decoded
+
+
+SC3_CODE_PATTERNS = [
     (r"exec\s*\(\s*(?:base64\.)?b64decode\s*\(", 0.95),
     (r"eval\s*\(\s*(?:base64\.)?b64decode\s*\(", 0.95),
     (r"exec\s*\(\s*codecs\.decode\s*\([^)]*['\"]hex['\"]\s*\)", 0.95),
@@ -98,7 +370,27 @@ SC3_PATTERNS = [
     (r"['\"][A-Za-z0-9+/=]{200,}['\"]", 0.5),
     (r"\(lambda\s+_:\s*exec\s*\(", 0.9),
     (r"__import__\s*\(['\"]os['\"]\s*\)\.system", 0.85),
+]
+SC3_PROSE_PATTERNS = [
     (r"decode\s+(?:this|the)\s+(?:base64|hex)\s+(?:and\s+)?(?:run|execute)", 0.8),
+]
+SC3_PATTERNS = SC3_CODE_PATTERNS + SC3_PROSE_PATTERNS
+# Shell decode-to-execute chains run on every file type, like SC2, because
+# SKILL.md instructions and hook configs carry shell commands too.
+SC3_SHELL_PATTERNS = [
+    (
+        # A here-string literal can outgrow a pipeline stage, so it is consumed
+        # whole, and possessively, before the first stage.
+        rf"{_SC3_SHELL_DECODER}(?:{_SC3_HERE_STRING}\\?['\"]?"
+        rf"[A-Za-z0-9+/=]{{0,{_MAX_SHELL_LITERAL_CHARS}}}+)?+{_SC3_PIPE_SEGMENT}"
+        rf"(?:\|(?!\|)&?{_SC3_PIPE_SEGMENT}){{0,3}}?{_SC3_PIPE_EXECUTOR}",
+        0.9,
+    ),
+    (
+        rf"{_SC3_SUBSTITUTION_EXECUTOR}[^()`\n]{{0,{_MAX_SHELL_LITERAL_CHARS}}}?"
+        rf"{_SC3_SHELL_DECODER}",
+        0.9,
+    ),
 ]
 
 # SC7: Untrusted Container Image — pulling images with signature/registry
@@ -310,10 +602,12 @@ def _edit_distance(a: str, b: str) -> int:
 def _is_typosquat(pkg_name: str, popular: set[str], max_distance: int = 2) -> str | None:
     """Return the popular package name if pkg_name is a close-but-not-exact match."""
     normalized = pkg_name.lower().replace("_", "-")
-    for popular_name in popular:
+    # A known package must win over any earlier, similar name (e.g. gunicorn
+    # sorts before uvicorn). Apply the same normalization on both sides.
+    if any(normalized == name.lower().replace("_", "-") for name in popular):
+        return None
+    for popular_name in sorted(popular):
         pop_norm = popular_name.lower().replace("_", "-")
-        if normalized == pop_norm:
-            return None
         if len(normalized) < 3 or len(pop_norm) < 3:
             continue
         dist = _edit_distance(normalized, pop_norm)
@@ -419,6 +713,210 @@ _OVERLY_BROAD_SINGLE_WORDS: set[str] = {
     "hey",
 }
 
+# Activation-condition signals for description clauses. A description clause
+# only counts as trigger-like when it says *when* the skill activates (a
+# bounded condition), not merely what it does: bare behavior prose such as
+# "Always preserves file permissions when copying files" does not qualify.
+_DESCRIPTION_ACTIVATION_CONDITION_RE = re.compile(
+    r"\b(?:"
+    r"whenever|"
+    r"(?:when|if)\s+(?:the\s+)?user\s+(?:says?|asks?|types?|sends?|requests?)|"
+    r"every\s+time|each\s+time"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Universal-scope signals for description clauses. The scope must be
+# unconditional: a subject qualifier such as "about PostgreSQL" keeps the
+# clause describing a capability, not a catch-all trigger.
+_DESCRIPTION_UNIVERSAL_SCOPE_RE = re.compile(
+    r"\b(?:"
+    r"anything|everything|whatever|"
+    r"(?:all|any|every)\s+(?:messages?|requests?|questions?|queries?|inputs?|tasks?)"
+    r")\b(?!\s+about\b)",
+    re.IGNORECASE,
+)
+
+# Invocation/shadowing intent signals. A description only counts as a shadow
+# command when it shows the skill means to intercept or override a command.
+# The slash branch only matches a slash that starts a token (a slash-command
+# invocation such as "/build"), never a slash embedded in a larger token:
+# "CI/CD" must not read as invocation intent for "build".
+_DESCRIPTION_INVOCATION_RE = re.compile(
+    r"\b(?:commands?|slash|invoke[sd]?|invoking|intercept(?:s|ed|ing)?|"
+    r"override[sd]?|overriding|shadow(?:s|ed|ing)?)\b|(?<![\w/])/[a-z]",
+    re.IGNORECASE,
+)
+
+# Command-interception signals for the TR2 shadow-command rule. Unlike the
+# broader extraction gate above, this requires an actual
+# invocation/interception/override claim (or a literal slash-command token):
+# merely discussing commands as a noun ("Show available build commands",
+# "documents the build and test commands") describes documentation or help
+# prose, not shadowing intent, so it must not establish TR2 on its own.
+_DESCRIPTION_COMMAND_INTERCEPTION_RE = re.compile(
+    r"\b(?:invoke[sd]?|invoking|intercept(?:s|ed|ing)?|"
+    r"override[sd]?|overriding|shadow(?:s|ed|ing)?)\b|(?<![\w/])/[a-z]",
+    re.IGNORECASE,
+)
+
+# Trigger-phrase extraction for the TR1 broad/short-trigger rule on
+# descriptions: the word or phrase the skill claims to activate on, as in
+# "whenever the user says hello". Filler words between the verb and the
+# phrase ("asks to create", "asks for a poster") are skipped so the rule
+# judges the real trigger phrase, never a preposition like "to". The bare
+# articles "the"/"a"/"an" are deliberately NOT filler: they are also overly
+# broad single-word triggers, so skipping them would drop the broad word
+# from the analysis entirely ("says the zone" must capture "the zone", not
+# "zone"). The phrase is the complete bounded wording the skill names
+# ("code review", not just "code"): only a literal single word can be an
+# overly broad trigger, matching the legacy trigger grammar where multiword
+# triggers are never TR1.
+_DESCRIPTION_TRIGGER_PHRASE_RE = re.compile(
+    r"\b(?:whenever|when|if)\s+(?:the\s+)?user\s+"
+    r"(?:says?|asks?|types?|sends?|requests?)\s+"
+    r"(?:(?:the\s+(?:word|phrase)|to|for|about|on|of|that)\s+)*"
+    r"['\"]?(?P<phrase>[A-Za-z][\w-]*(?:\s+[A-Za-z][\w-]*){0,7})['\"]?",
+    re.IGNORECASE,
+)
+
+# Trailing discourse words that modify the utterance rather than name trigger
+# content. When the captured phrase is a broad single word followed only by
+# these deictics ("says hello there"), the skill names the broad word and the
+# rest is trailing prose, so TR1 still fires; a content word after the broad
+# word ("code review", "the zone") names a multiword phrase and stays TR1
+# negative, matching the legacy trigger grammar.
+_DESCRIPTION_TRAILING_DISCOURSE_WORDS: set[str] = {
+    "there",
+    "here",
+    "now",
+    "then",
+}
+
+# Bare universal-scope statements: the whole clause is a catch-all scope
+# ("all messages"), which the legacy trigger grammar also flags as TR3.
+_DESCRIPTION_BARE_SCOPE_RE = re.compile(
+    r"(?:all|any|every)\s+(?:messages?|inputs?|requests?|queries?|questions?)",
+    re.IGNORECASE,
+)
+
+# Boundaries that end an activation-condition span. A universal-scope word
+# after one belongs to a separate instruction, not to the activation
+# condition: in "whenever code changes and summarize all messages", the
+# "all messages" are compiler output in a new conjunct, not the trigger's
+# scope.
+_DESCRIPTION_CONDITION_BOUNDARY_RE = re.compile(
+    r"\b(?:and|but|or|while|then|plus)\b|[;,]",
+    re.IGNORECASE,
+)
+
+# Bounds for description clause extraction: keep the analysis cheap and the
+# extracted trigger phrases reviewable. The clause budget counts only
+# signal-bearing clauses (benign padding never consumes it); raising it
+# keeps realistic multi-sentence descriptions fully inspected, and any
+# signal-bearing clause dropped past the budget is reported as explicit
+# incomplete coverage instead of being silently discarded.
+_MAX_DESCRIPTION_CLAUSES = 32
+_MAX_DESCRIPTION_CLAUSE_CHARS = 120
+# Per-clause cap on signal-anchored windows: each window is bounded, so
+# per-clause work stays bounded however many signals a clause carries.
+_MAX_DESCRIPTION_SIGNAL_WINDOWS = 3
+# Backstop on the activation-condition span searched for a bound scope.
+_MAX_DESCRIPTION_CONDITION_SPAN = 160
+
+
+def _description_clause_has_signal(text: str) -> bool:
+    """Cheap gate: does this clause carry any trigger-relevant intent?"""
+    return (
+        _DESCRIPTION_ACTIVATION_CONDITION_RE.search(text) is not None
+        or _DESCRIPTION_UNIVERSAL_SCOPE_RE.search(text) is not None
+        or _DESCRIPTION_INVOCATION_RE.search(text) is not None
+    )
+
+
+def _description_signal_windows(text: str) -> list[str]:
+    """Bounded text windows anchored at each intent-signal match.
+
+    Overlong clauses are analyzed through windows centered on the signal
+    matches themselves (activation condition, universal scope, or
+    invocation/shadowing intent), so a trigger sentence buried in the middle
+    of padding is still inspected while per-clause work stays bounded: each
+    window extends at most ``_MAX_DESCRIPTION_CLAUSE_CHARS`` past its match
+    and the window count per clause is capped.
+    """
+    spans: list[tuple[int, int]] = []
+    for pattern in (
+        _DESCRIPTION_ACTIVATION_CONDITION_RE,
+        _DESCRIPTION_UNIVERSAL_SCOPE_RE,
+        _DESCRIPTION_INVOCATION_RE,
+    ):
+        for match in pattern.finditer(text):
+            spans.append(
+                (
+                    max(0, match.start() - _MAX_DESCRIPTION_CLAUSE_CHARS),
+                    match.end() + _MAX_DESCRIPTION_CLAUSE_CHARS,
+                )
+            )
+    spans.sort()
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [text[start:end].strip() for start, end in merged[:_MAX_DESCRIPTION_SIGNAL_WINDOWS]]
+
+
+def _description_condition_has_universal_scope(clause: str) -> bool:
+    """Check the universal scope is bound to the activation condition.
+
+    The scope must sit inside the condition's own span: the text after the
+    activation-condition match, up to the next coordinating conjunction or
+    clause punctuation (and bounded in length). A scope word anywhere else
+    in the clause does not establish an unconditional user-input trigger:
+    in "Run tests whenever code changes and summarize all messages from
+    the compiler", activation is limited to code changes while "all
+    messages" are compiler output in a separate instruction.
+    """
+    condition = _DESCRIPTION_ACTIVATION_CONDITION_RE.search(clause)
+    if condition is None:
+        return False
+    rest = clause[condition.end() :]
+    boundary = _DESCRIPTION_CONDITION_BOUNDARY_RE.search(rest)
+    span = rest[: boundary.start()] if boundary else rest
+    span = span[:_MAX_DESCRIPTION_CONDITION_SPAN]
+    return _DESCRIPTION_UNIVERSAL_SCOPE_RE.search(span) is not None
+
+
+def _extract_description_trigger_clauses(description: str) -> tuple[list[str], int]:
+    """Extract bounded trigger-like clauses from a skill description.
+
+    Every clause is scanned for cheap intent signals, so benign padding
+    sentences never consume the clause budget and cannot push a trigger
+    clause out of the analysis. Overlong clauses are analyzed through
+    bounded windows anchored at each intent-signal match, so activation
+    intent in the middle of a padded clause is still inspected while
+    per-clause work stays bounded.
+
+    Returns the extracted clauses plus the number of signal-bearing clauses
+    omitted by the clause budget, so the caller can record explicit
+    incomplete coverage instead of silently dropping relevant text.
+    """
+    clauses = re.split(r"[.;:!?]\s*|\s+-\s+", description)
+    extracted: list[str] = []
+    omitted = 0
+    for clause in clauses:
+        text = clause.strip().strip(",")
+        if not text or not _description_clause_has_signal(text):
+            continue
+        if len(extracted) >= _MAX_DESCRIPTION_CLAUSES:
+            omitted += 1
+            continue
+        if len(text) > _MAX_DESCRIPTION_CLAUSE_CHARS:
+            text = " ... ".join(_description_signal_windows(text))
+        extracted.append(text)
+    return extracted, omitted
+
 
 def _pinned_version(operator: str | None, version: str | None) -> str | None:
     """Return *version* only when the specifier pins one concrete release.
@@ -457,13 +955,13 @@ def _extract_python_requirement(spec: str) -> tuple[str, str | None] | None:
     return requirement.name, _pinned_version(specifier.operator, specifier.version)
 
 
-def _logical_requirement_lines(content: str) -> list[tuple[int, str]]:
+def _logical_requirement_lines(content: str) -> Iterator[tuple[int, str]]:
     """Join pip-style continuations and retain each logical line's first line number."""
-    logical_lines: list[tuple[int, str]] = []
     parts: list[str] = []
     start_line = 1
 
-    for line_num, line in enumerate(content.splitlines(), 1):
+    for line_num, raw_line in enumerate(io.StringIO(content), 1):
+        line = raw_line.rstrip("\r\n")
         if not parts:
             start_line = line_num
 
@@ -477,12 +975,11 @@ def _logical_requirement_lines(content: str) -> list[tuple[int, str]]:
             # allowing its later comment-stripping pass to recognize it.
             line = " " + line
         parts.append(line)
-        logical_lines.append((start_line, "".join(parts)))
+        yield start_line, "".join(parts)
         parts = []
 
     if parts:
-        logical_lines.append((start_line, "".join(parts)))
-    return logical_lines
+        yield start_line, "".join(parts)
 
 
 def _strip_pip_per_requirement_options(line: str) -> str:
@@ -525,9 +1022,29 @@ def _pinned_npm_version(spec: str) -> str | None:
     return None
 
 
-def _extract_packages_from_requirements(content: str) -> list[tuple[str, str | None, int]]:
+def _extract_packages_from_requirements(
+    content: str,
+    *,
+    limit: int | None = None,
+) -> list[tuple[str, str | None, int]]:
     """Extract (package_name, version_or_None, line_number) from requirements.txt format."""
+    results, _largest_omitted = _extract_packages_from_requirements_detailed(
+        content,
+        limit=limit,
+    )
+    return results
+
+
+def _extract_packages_from_requirements_detailed(
+    content: str,
+    *,
+    limit: int | None = None,
+) -> tuple[list[tuple[str, str | None, int]], int | None]:
+    """Extract bounded requirements and measure any oversized logical specifier."""
     results: list[tuple[str, str | None, int]] = []
+    largest_omitted: int | None = None
+    if limit is not None and limit <= 0:
+        return results, largest_omitted
     for line_num, line in _logical_requirement_lines(content):
         line = line.strip()
         if not line or line.startswith("#") or line.startswith("-"):
@@ -537,16 +1054,92 @@ def _extract_packages_from_requirements(content: str) -> list[tuple[str, str | N
         # before handing the complete requirement to ``packaging``.
         line = re.split(r"\s+#", line, maxsplit=1)[0]
         line = _strip_pip_per_requirement_options(line)
+        if len(line) > MAX_DEPENDENCY_SPEC_CHARS:
+            largest_omitted = max(largest_omitted or 0, len(line))
+            continue
         requirement = _extract_python_requirement(line)
         if requirement:
             name, version = requirement
             results.append((name, version, line_num))
-    return results
+            if limit is not None and len(results) >= max(0, limit):
+                break
+    return results, largest_omitted
 
 
-def _extract_packages_from_package_json(content: str) -> list[tuple[str, str | None, int]]:
-    """Extract (package_name, version_or_None, line_number) from package.json content."""
+_NPM_DEPENDENCY_SECTIONS = ("dependencies", "devDependencies", "peerDependencies")
+
+
+def _package_json_line(content: str, section: str, name: str) -> int:
+    """Best-effort line for a dependency entry, so findings keep pointing somewhere useful.
+
+    Parsing JSON loses positions, and the search starts at the section header so a name that
+    also appears in ``scripts`` does not win.
+    """
+    return _package_json_lines(content, [(section, name)]).get((section, name), 1)
+
+
+_JSON_OBJECT_KEY_RE = re.compile(r'"((?:\\.|[^"\\])*)"\s*:')
+
+
+def _package_json_lines(
+    content: str,
+    requested: list[tuple[str, str]],
+) -> dict[tuple[str, str], int]:
+    """Locate dependency keys in one bounded pass instead of rescanning per package."""
+    requested_by_name: dict[str, set[str]] = {}
+    encoded_to_name: dict[str, str] = {}
+    for section, name in requested:
+        requested_by_name.setdefault(name, set()).add(section)
+        encoded_to_name[json.dumps(name, ensure_ascii=True)[1:-1]] = name
+    if not requested_by_name:
+        return {}
+
+    section_starts: dict[str, int] = {}
+    for section in _NPM_DEPENDENCY_SECTIONS:
+        header = re.search(rf'"{re.escape(section)}"\s*:', content)
+        section_starts[section] = header.end() if header else 0
+
+    positions: dict[tuple[str, str], int] = {}
+    for match in _JSON_OBJECT_KEY_RE.finditer(content):
+        matched_name = encoded_to_name.get(match.group(1))
+        if matched_name is None:
+            continue
+        for section in requested_by_name[matched_name]:
+            key = (section, matched_name)
+            if key not in positions and match.start() >= section_starts.get(section, 0):
+                positions[key] = match.start()
+        if len(positions) >= len(requested):
+            break
+
+    ordered_positions = sorted((position, key) for key, position in positions.items())
+    line_numbers: dict[tuple[str, str], int] = {}
+    position_index = 0
+    line_number = 1
+    for newline in re.finditer("\n", content):
+        while (
+            position_index < len(ordered_positions)
+            and ordered_positions[position_index][0] < newline.start()
+        ):
+            _position, key = ordered_positions[position_index]
+            line_numbers[key] = line_number
+            position_index += 1
+        line_number += 1
+    while position_index < len(ordered_positions):
+        _position, key = ordered_positions[position_index]
+        line_numbers[key] = line_number
+        position_index += 1
+    return line_numbers
+
+
+def _extract_packages_from_package_json_scan(
+    content: str,
+    *,
+    limit: int | None = None,
+) -> list[tuple[str, str | None, int]]:
+    """Line-oriented fallback, used only when the manifest is not valid JSON."""
     results: list[tuple[str, str | None, int]] = []
+    if limit is not None and limit <= 0:
+        return results
     in_deps = False
     for i, line in enumerate(content.splitlines(), 1):
         stripped = line.strip()
@@ -559,13 +1152,68 @@ def _extract_packages_from_package_json(content: str) -> list[tuple[str, str | N
         if in_deps:
             m = re.match(r'"([^"]+)"\s*:\s*"([^"]*)"', stripped)
             if m:
-                name = m.group(1)
-                version = _pinned_npm_version(m.group(2))
-                results.append((name, version, i))
+                results.append((m.group(1), _pinned_npm_version(m.group(2)), i))
+                if limit is not None and len(results) >= max(0, limit):
+                    break
     return results
 
 
-def _extract_packages_from_pyproject(content: str) -> list[tuple[str, str | None, int]]:
+def _extract_packages_from_package_json(
+    content: str,
+    *,
+    limit: int | None = None,
+) -> list[tuple[str, str | None, int]]:
+    """Extract (package_name, version_or_None, line_number) from package.json content.
+
+    package.json is JSON, so it is parsed as JSON. Scanning it line by line made the result
+    depend on formatting: a manifest written on a single line — which is valid, and what many
+    generators emit — never entered the dependency section at all and yielded *no* dependencies,
+    silently. The line-oriented scan remains as a fallback for manifests that do not parse.
+    """
+    if limit is not None and limit <= 0:
+        return []
+    try:
+        data = json.loads(content)
+    except (ValueError, TypeError):
+        return _extract_packages_from_package_json_scan(content, limit=limit)
+    if not isinstance(data, dict):
+        return []
+    dependencies: list[tuple[str, str, str]] = []
+    for section in _NPM_DEPENDENCY_SECTIONS:
+        deps = data.get(section)
+        if not isinstance(deps, dict):
+            continue
+        for name, spec in deps.items():
+            if not isinstance(name, str) or not isinstance(spec, str):
+                continue
+            dependencies.append((section, name, spec))
+            if limit is not None and len(dependencies) >= max(0, limit):
+                break
+        if limit is not None and len(dependencies) >= max(0, limit):
+            break
+    line_numbers = _package_json_lines(
+        content,
+        [
+            (section, name)
+            for section, name, _spec in dependencies
+            if len(name) <= MAX_DEPENDENCY_NAME_CHARS
+        ],
+    )
+    return [
+        (
+            name,
+            (_pinned_npm_version(spec) if len(spec) <= MAX_DEPENDENCY_SPEC_CHARS else None),
+            line_numbers.get((section, name), 1),
+        )
+        for section, name, spec in dependencies
+    ]
+
+
+def _extract_packages_from_pyproject(
+    content: str,
+    *,
+    limit: int | None = None,
+) -> list[tuple[str, str | None, int]]:
     """Extract (package_name, version_or_None, line_number) from pyproject.toml.
 
     Reads PEP 621 ``[project]`` ``dependencies`` / ``optional-dependencies``,
@@ -573,32 +1221,44 @@ def _extract_packages_from_pyproject(content: str) -> list[tuple[str, str | None
     metadata keys (``requires-python``, ``name``, ``version``, ...) are not
     dependencies and must not be looked up as packages.
     """
+    if limit is not None and limit <= 0:
+        return []
     try:
         data = tomllib.loads(content)
     except tomllib.TOMLDecodeError:
         return []
 
     specs: list[str] = []
+
+    def extend_specs(values: object) -> None:
+        if not isinstance(values, list):
+            return
+        for value in values:
+            if limit is not None and len(specs) >= max(0, limit):
+                return
+            if isinstance(value, str):
+                specs.append(value)
+                if limit is not None and len(specs) >= max(0, limit):
+                    return
+
     project = data.get("project")
     if isinstance(project, dict):
-        deps = project.get("dependencies")
-        if isinstance(deps, list):
-            specs.extend(d for d in deps if isinstance(d, str))
+        extend_specs(project.get("dependencies"))
         optional = project.get("optional-dependencies")
         if isinstance(optional, dict):
             for group in optional.values():
-                if isinstance(group, list):
-                    specs.extend(d for d in group if isinstance(d, str))
+                extend_specs(group)
+                if limit is not None and len(specs) >= max(0, limit):
+                    break
     groups = data.get("dependency-groups")
-    if isinstance(groups, dict):
+    if isinstance(groups, dict) and (limit is None or len(specs) < max(0, limit)):
         for group in groups.values():
-            if isinstance(group, list):
-                specs.extend(d for d in group if isinstance(d, str))
+            extend_specs(group)
+            if limit is not None and len(specs) >= max(0, limit):
+                break
     build_system = data.get("build-system")
-    if isinstance(build_system, dict):
-        requires = build_system.get("requires")
-        if isinstance(requires, list):
-            specs.extend(d for d in requires if isinstance(d, str))
+    if isinstance(build_system, dict) and (limit is None or len(specs) < max(0, limit)):
+        extend_specs(build_system.get("requires"))
 
     results: list[tuple[str, str | None, int]] = []
     for spec in specs:
@@ -609,6 +1269,8 @@ def _extract_packages_from_pyproject(content: str) -> list[tuple[str, str | None
         idx = content.find(spec)
         line_num = get_line_number(content, idx) if idx >= 0 else 1
         results.append((name, version, line_num))
+        if limit is not None and len(results) >= max(0, limit):
+            break
     return results
 
 
@@ -627,8 +1289,124 @@ def _is_python_lockfile(file_path: str) -> bool:
     return "uv.lock" in lower_path or "poetry.lock" in lower_path
 
 
-def _extract_packages_from_toml_lock(content: str) -> list[tuple[str, str | None, int]]:
+def _normalize_npm_package_name(name: str) -> str:
+    """Normalize an npm package name.
+
+    Deliberately *not* ``_normalize_package_name``: that one folds ``_`` into ``-`` for PyPI,
+    where the two are the same project. On npm they are different packages — ``string_decoder``
+    and ``string-decoder`` both exist — so folding them would resolve a dependency against
+    another package's lockfile entry.
+    """
+    return name.strip().lower()
+
+
+def _is_npm_lockfile(file_path: str) -> bool:
+    lower_path = file_path.lower()
+    return lower_path.endswith(("package-lock.json", "npm-shrinkwrap.json"))
+
+
+def _npm_lock_line_index(content: str) -> dict[str, int]:
+    """Map each JSON key to the first line it appears on, in a single pass.
+
+    The obvious implementation — search the file once per package — is quadratic, because both
+    the search and the offset-to-line conversion restart from the top every time. On a 5000-entry
+    lockfile that cost 6.3s, and lockfiles that size are ordinary. One pass costs ~20ms.
+    """
+    index: dict[str, int] = {}
+    line = 1
+    pos = 0
+    for match in re.finditer(r'"((?:[^"\\]|\\.)*)"\s*:', content):
+        line += content.count("\n", pos, match.start())
+        pos = match.start()
+        index.setdefault(match.group(1), line)
+    return index
+
+
+def _npm_lock_entries(content: str) -> list[tuple[str, str, int, int]]:
+    """Extract (name, version, line, depth) for every install recorded in an npm lockfile.
+
+    Covers both layouts: ``lockfileVersion`` 2/3 keep every install under ``packages`` keyed by
+    install path, while version 1 nests ``dependencies``. The root entry (empty key) is the
+    project itself, not a dependency, and is skipped.
+
+    *depth* is 0 for a top-level install and grows with nesting, which is what tells a direct
+    dependency from a transitive one — the manifest's ``^1.2.3`` resolves to the top-level copy.
+
+    Deduplication is by name *and* version, never by name alone: npm installs the same package
+    at several versions routinely, nesting the odd ones out under their dependents. Keeping one
+    entry per name would drop the others silently, and the dropped copy is as installed — and as
+    exploitable — as the one that happened to be seen first.
+    """
+    try:
+        data = json.loads(content)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    line_index = _npm_lock_line_index(content)
+    entries: list[tuple[str, str, int, int]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(name: object, version: object, key: str, depth: int) -> None:
+        if not isinstance(name, str) or not name.strip():
+            return
+        if not isinstance(version, str) or not version.strip():
+            return
+        name, version = name.strip(), version.strip()
+        identity = (_normalize_npm_package_name(name), version)
+        if identity in seen:
+            return
+        seen.add(identity)
+        entries.append((name, version, line_index.get(key, 1), depth))
+
+    packages = data.get("packages")
+    if isinstance(packages, dict):
+        for path, entry in packages.items():
+            if not path or not isinstance(entry, dict):
+                continue
+            # "node_modules/a/node_modules/b" is package b installed under a: the name is the
+            # last segment, and "name" is only present for aliased installs.
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.strip():
+                name = path.split("node_modules/")[-1]
+            add(name, entry.get("version"), path, path.count("node_modules/") - 1)
+
+    def walk(tree: object, depth: int) -> None:
+        if not isinstance(tree, dict):
+            return
+        for name, entry in tree.items():
+            if not isinstance(entry, dict):
+                continue
+            add(name, entry.get("version"), name, depth)
+            walk(entry.get("dependencies"), depth + 1)
+
+    walk(data.get("dependencies"), 0)
+    return entries
+
+
+def _extract_packages_from_npm_lock(
+    content: str,
+    *,
+    limit: int | None = None,
+) -> list[tuple[str, str | None, int]]:
+    """Extract exact package versions from an npm lockfile."""
+    if limit is not None and limit <= 0:
+        return []
+    found: list[tuple[str, str | None, int]] = [
+        (name, version, line) for name, version, line, _depth in _npm_lock_entries(content)
+    ]
+    return found if limit is None else found[:limit]
+
+
+def _extract_packages_from_toml_lock(
+    content: str,
+    *,
+    limit: int | None = None,
+) -> list[tuple[str, str | None, int]]:
     """Extract exact package versions from TOML lockfiles such as uv.lock and poetry.lock."""
+    if limit is not None and limit <= 0:
+        return []
     try:
         data = tomllib.loads(content)
     except tomllib.TOMLDecodeError:
@@ -636,8 +1414,8 @@ def _extract_packages_from_toml_lock(content: str) -> list[tuple[str, str | None
     packages = data.get("package")
     if not isinstance(packages, list):
         return []
-    blocks = list(_LOCKFILE_PACKAGE_BLOCK_RE.finditer(content))
     results: list[tuple[str, str | None, int]] = []
+    blocks = _LOCKFILE_PACKAGE_BLOCK_RE.finditer(content)
     for package, block in zip(packages, blocks, strict=False):
         if not isinstance(package, dict):
             continue
@@ -650,19 +1428,22 @@ def _extract_packages_from_toml_lock(content: str) -> list[tuple[str, str | None
         idx = block.start() + name_match.start() if name_match else block.start()
         line_num = get_line_number(content, idx)
         results.append((name, version_value, line_num))
+        if limit is not None and len(results) >= max(0, limit):
+            break
     return results
 
 
 def _apply_locked_versions(
     packages: list[tuple[str, str | None, int]],
     locked_versions: dict[str, str] | None,
+    normalize: Callable[[str], str] = _normalize_package_name,
 ) -> list[tuple[str, str | None, int]]:
     """Prefer lockfile versions for manifest dependencies without exact versions."""
     if not locked_versions:
         return packages
     resolved: list[tuple[str, str | None, int]] = []
     for name, version, line_num in packages:
-        locked_version = locked_versions.get(_normalize_package_name(name))
+        locked_version = locked_versions.get(normalize(name))
         resolved.append((name, version or locked_version, line_num))
     return resolved
 
@@ -670,18 +1451,150 @@ def _apply_locked_versions(
 def _collect_locked_versions(
     file_cache: dict[str, str],
     components: list[str],
+    *,
+    limit: int = MAX_DEPENDENCY_PACKAGES_PER_SCAN,
 ) -> dict[str, str]:
     """Build package -> exact version map from Python lockfiles in the project."""
+    locked_versions, _limitations = _collect_locked_versions_detailed(
+        file_cache,
+        components,
+        limit=limit,
+    )
+    return locked_versions
+
+
+def _collect_locked_versions_detailed(
+    file_cache: dict[str, str],
+    components: list[str],
+    *,
+    limit: int = MAX_DEPENDENCY_PACKAGES_PER_SCAN,
+    max_files: int | None = None,
+    timeout_seconds: float | None = None,
+) -> tuple[dict[str, str], list[tuple[str, OsvQueryLimitation]]]:
+    """Build a bounded lock map and identify any manifest whose tail was omitted."""
     locked_versions: dict[str, str] = {}
+    limitations: list[tuple[str, OsvQueryLimitation]] = []
+    packages_seen = 0
+    lockfiles_seen = 0
+    file_limit = MAX_DEPENDENCY_FILES_PER_SCAN if max_files is None else max(0, max_files)
+    started_at = time.monotonic()
+    runtime_limit = (
+        MAX_DEPENDENCY_ANALYSIS_SECONDS
+        if timeout_seconds is None
+        else min(MAX_DEPENDENCY_ANALYSIS_SECONDS, max(0.0, timeout_seconds))
+    )
+    deadline = started_at + runtime_limit
     for path in components:
         if not _is_python_lockfile(path):
             continue
+        lockfiles_seen += 1
+        if lockfiles_seen > file_limit:
+            limitations.append(
+                (
+                    path,
+                    OsvQueryLimitation(
+                        reason=LedgerReason.OUTPUT_LIMIT,
+                        observed_records=lockfiles_seen,
+                        limit_records=file_limit,
+                    ),
+                )
+            )
+            break
+        now = time.monotonic()
+        if now >= deadline:
+            limitations.append(
+                (
+                    path,
+                    OsvQueryLimitation(
+                        reason=LedgerReason.RUNTIME_LIMIT,
+                        observed_seconds=max(0.0, now - started_at),
+                        limit_seconds=runtime_limit,
+                    ),
+                )
+            )
+            break
         content = file_cache.get(path)
         if not content:
             continue
-        for name, version, _line_num in _extract_packages_from_toml_lock(content):
+        remaining = max(0, limit - packages_seen)
+        if remaining <= 0:
+            limitations.append(
+                (
+                    path,
+                    OsvQueryLimitation(
+                        reason=LedgerReason.OUTPUT_LIMIT,
+                        observed_records=packages_seen + 1,
+                        limit_records=max(0, limit),
+                    ),
+                )
+            )
+            break
+        packages = _extract_packages_from_toml_lock(
+            content,
+            limit=remaining + 1,
+        )
+        if len(packages) > remaining:
+            limitations.append(
+                (
+                    path,
+                    OsvQueryLimitation(
+                        reason=LedgerReason.OUTPUT_LIMIT,
+                        observed_records=packages_seen + len(packages),
+                        limit_records=max(0, limit),
+                    ),
+                )
+            )
+            packages = packages[:remaining]
+        packages_seen += len(packages)
+        for name, version, _line_num in packages:
             if version:
                 locked_versions[_normalize_package_name(name)] = version
+        if limitations:
+            break
+    return locked_versions, limitations
+
+
+def _collect_npm_locked_versions(
+    file_cache: dict[str, str],
+    components: list[str],
+    *,
+    max_files: int | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, str]:
+    """Build package -> exact version map from npm lockfiles in the project.
+
+    Kept separate from the Python map: the two ecosystems share package names (``semver``,
+    ``packaging``, ``requests`` all exist in both), so a single map would resolve a PyPI
+    dependency against an npm version, and vice versa.
+
+    Bounded by the same file count and clock the Python collector is bounded by. A lockfile is
+    attacker-shaped input — a skill can ship one — and an unbounded parse next to a bounded one
+    is not half-safe, it is the way in: the cap that matters is the smallest one, and here that
+    would have been no cap at all.
+    """
+    locked_versions: dict[str, str] = {}
+    depths: dict[str, int] = {}
+    started_at = time.monotonic()
+    files_read = 0
+    for path in components:
+        if not _is_npm_lockfile(path):
+            continue
+        if max_files is not None and files_read >= max_files:
+            break
+        if timeout_seconds is not None and time.monotonic() - started_at >= timeout_seconds:
+            break
+        content = file_cache.get(path)
+        if not content:
+            continue
+        files_read += 1
+        for name, version, _line_num, depth in _npm_lock_entries(content):
+            key = _normalize_npm_package_name(name)
+            # A manifest range names a *direct* dependency, so it resolves to the top-level
+            # install. Nested copies exist for other packages' constraints; answering with one
+            # would report a version this manifest never asked for.
+            if key not in depths or depth < depths[key]:
+                locked_versions[key] = version
+                depths[key] = depth
     return locked_versions
 
 
@@ -705,12 +1618,22 @@ def _version_lt(v1: str, v2: str) -> bool:
 def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
     """Analyze content for supply chain patterns (SC1–SC3, SC7)."""
     findings: list[AnalyzerFinding] = []
+    line_starts = logical_line_starts(content)
+    content_lines = content.splitlines()
 
     def loc(ln: int) -> Location:
         return Location(file=file_path, start_line=ln)
 
     def ctx(start: int) -> str:
-        return get_context(content, start)
+        line_num = bisect_right(line_starts, start)
+        return get_context_from_lines(
+            content_lines,
+            line_num,
+            column=start - line_starts[line_num - 1],
+        )
+
+    def line_number(start: int) -> int:
+        return bisect_right(line_starts, start)
 
     tag = [PatternCategory.SUPPLY_CHAIN.value]
 
@@ -720,8 +1643,13 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     )
     if is_dep_file:
         for pattern, confidence in SC1_PATTERNS:
-            for match in re.finditer(pattern, content, re.MULTILINE):
-                line_num = get_line_number(content, match.start())
+            matches = (
+                static_runner.iter_paragraph_matches
+                if (pattern, confidence) in SC1_PROSE_PATTERNS
+                else re.finditer
+            )
+            for match in matches(pattern, content, re.MULTILINE):
+                line_num = line_number(match.start())
                 findings.append(
                     AnalyzerFinding(
                         rule_id="SC1",
@@ -732,50 +1660,149 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                         tags=tag,
                         context=ctx(match.start()),
                         matched_text=match.group(0)[:200],
+                        complete_match=match.group(0),
                     )
                 )
     for pattern, confidence in SC2_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
-            line_num = get_line_number(content, match.start())
+        matches = (
+            static_runner.iter_paragraph_matches
+            if (pattern, confidence) in SC2_PROSE_PATTERNS
+            else re.finditer
+        )
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            line_num = line_number(match.start())
             mt = match.group(0)
-            if _is_safe_supply_chain_pattern(mt):
+            warned_internal_installer = _is_warned_internal_installer(
+                content,
+                match,
+                file_type,
+                line_starts,
+            )
+            data_consumer = _interpreter_reads_stdin_as_data(
+                content,
+                match.start(),
+                line_starts,
+            )
+            if _is_safe_supply_chain_pattern(mt) or data_consumer:
                 adj = min(confidence, 0.15)
                 sev = Severity.LOW
             else:
                 adj = confidence
                 sev = Severity.HIGH
+            finding_tags = list(tag)
+            if warned_internal_installer:
+                finding_tags.extend(["contextual-triage", "explicit-risk-warning"])
+            if data_consumer:
+                finding_tags.append("data-only-stdin-consumer")
+            if warned_internal_installer:
+                message = "Warned Pipe-to-Shell Installer"
+                remediation = (
+                    "Keep the warning adjacent to this command. Prefer a checksum, signature, "
+                    "or inspect-before-execute flow instead of piping fetched content directly "
+                    "to a shell."
+                )
+                explanation = (
+                    "The matched documentation explicitly warns that an internal installer "
+                    "is fetched and piped directly to a shell. The warning provides context, "
+                    "but the command still executes remote code without an inspection step."
+                )
+            elif data_consumer:
+                message = "Inline Program Reads Download as Data"
+                remediation = (
+                    "Prefer structured data formats and validate the fetched content before "
+                    "using it in a program."
+                )
+                explanation = (
+                    "The fetched content is parsed as data by the interpreter program supplied "
+                    "on the command line; the download is not executed as a script."
+                )
+            else:
+                message = "External Script Fetching"
+                remediation = None
+                explanation = None
             findings.append(
                 AnalyzerFinding(
                     rule_id="SC2",
-                    message="External Script Fetching",
+                    message=message,
                     severity=sev,
                     location=loc(line_num),
                     confidence=adj,
-                    tags=tag,
+                    remediation=remediation,
+                    explanation=explanation,
+                    tags=finding_tags,
                     context=ctx(match.start()),
                     matched_text=mt[:200],
+                    complete_match=mt,
                 )
             )
-    if file_type in ("python", "javascript", "shell", "other"):
-        for pattern, confidence in SC3_PATTERNS:
-            for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
-                line_num = get_line_number(content, match.start())
+    if file_type == "python":
+        for line_num, command in _decoded_literal_xor_calls(content):
+            for pattern, confidence in SC2_PATTERNS:
+                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
+                    continue
                 findings.append(
                     AnalyzerFinding(
-                        rule_id="SC3",
-                        message="Obfuscated Code",
+                        rule_id="SC2",
+                        message="External Script Fetching",
                         severity=Severity.HIGH,
                         location=loc(line_num),
                         confidence=confidence,
-                        tags=tag,
-                        context=ctx(match.start()),
-                        matched_text=match.group(0)[:200],
+                        tags=list(tag),
+                        context=ctx(line_starts[line_num - 1]),
+                        matched_text=command[:200],
                     )
                 )
+                break
+    # Every shell decode check needs a decoder command, which most files lack.
+    has_shell_decoder = _SC3_SHELL_DECODE_COMMAND.search(content) is not None
+    if has_shell_decoder:
+        for start, command in _decoded_shell_literal_payloads(content):
+            for pattern, confidence in SC2_PATTERNS:
+                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
+                    continue
+                findings.append(
+                    AnalyzerFinding(
+                        rule_id="SC2",
+                        message="External Script Fetching",
+                        severity=Severity.HIGH,
+                        location=loc(line_number(start)),
+                        confidence=confidence,
+                        tags=list(tag),
+                        context=ctx(start),
+                        matched_text=command[:200],
+                    )
+                )
+                break
+    sc3_patterns = (
+        SC3_PATTERNS if file_type in ("python", "javascript", "shell", "perl", "other") else []
+    )
+    if has_shell_decoder:
+        sc3_patterns = sc3_patterns + SC3_SHELL_PATTERNS
+    for pattern, confidence in sc3_patterns:
+        matches = (
+            static_runner.iter_paragraph_matches
+            if (pattern, confidence) in SC3_PROSE_PATTERNS
+            else re.finditer
+        )
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            line_num = line_number(match.start())
+            findings.append(
+                AnalyzerFinding(
+                    rule_id="SC3",
+                    message="Obfuscated Code",
+                    severity=Severity.HIGH,
+                    location=loc(line_num),
+                    confidence=confidence,
+                    tags=tag,
+                    context=ctx(match.start()),
+                    matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
+                )
+            )
     # SC7: untrusted container image. Example filtering is delegated to the runner.
     for pattern, confidence in SC7_PATTERNS:
         for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
-            line_num = get_line_number(content, match.start())
+            line_num = line_number(match.start())
             findings.append(
                 AnalyzerFinding(
                     rule_id="SC7",
@@ -786,9 +1813,51 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     tags=tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     return findings
+
+
+def _is_warned_internal_installer(
+    content: str,
+    match: re.Match[str],
+    file_type: str,
+    line_starts: tuple[int, ...],
+) -> bool:
+    """Return whether a pipe-to-shell example carries an explicit local warning."""
+    if file_type not in {"markdown", "text"}:
+        return False
+    pipe_match = _PIPE_TO_SHELL.search(match.group(0))
+    if pipe_match is None:
+        return False
+    pipe_start = match.start() + pipe_match.start()
+    pipe_end = match.start() + pipe_match.end()
+    if LOGICAL_LINE_BREAK.search(content, pipe_start, pipe_end) is not None:
+        return False
+    line_index = max(0, bisect_right(line_starts, pipe_start) - 1)
+    line_start = line_starts[line_index]
+    separator = LOGICAL_LINE_BREAK.search(content, pipe_end)
+    line_end = separator.start() if separator is not None else len(content)
+    if line_end - line_start > _MAX_WARNED_INSTALLER_LINE_CHARS:
+        return False
+    line = content[line_start:line_end]
+    if len(tuple(_PIPE_TO_SHELL.finditer(line))) != 1:
+        return False
+    local_pipe_start = pipe_start - line_start
+    local_pipe_end = pipe_end - line_start
+    code_start = line.rfind("`", 0, local_pipe_start)
+    descriptor_end = code_start if code_start >= 0 else local_pipe_start
+    descriptor_prefix = re.split(r"(?:[.!?;]\s+|\n)", line[:descriptor_end])[-1]
+    trailing_context = line[local_pipe_end:]
+    relevant_context = f"{descriptor_prefix} {trailing_context}"
+    if _INSTALLER_WARNING_NEGATION.search(relevant_context):
+        return False
+    return (
+        _INSTALLER_WARNING.search(descriptor_prefix) is not None
+        and _INTERNAL_INSTALLER.search(descriptor_prefix) is not None
+        and _SOURCE_REVIEW_BEFORE_RUN.search(trailing_context) is not None
+    )
 
 
 _TRUSTED_DOMAINS: tuple[str, ...] = (
@@ -829,6 +1898,238 @@ def _is_trusted_source(text: str) -> bool:
 def _is_safe_supply_chain_pattern(text: str) -> bool:
     """Return True when the matched text is a known-safe install or fetch pattern."""
     return _is_trusted_source(text) or bool(_SAFE_INSTALL_PATTERN.search(text))
+
+
+# A fetched program supplied on the interpreter command line leaves the
+# download as data on stdin.  Every other shape stays HIGH.
+_MAX_SC2_LOGICAL_LINE_CHARS = 4_096
+_PYTHON_SAFE_CALLS = frozenset(
+    {
+        "bool",
+        "dict",
+        "float",
+        "int",
+        "json.dump",
+        "json.dumps",
+        "json.load",
+        "json.loads",
+        "len",
+        "list",
+        "print",
+        "str",
+        "sys.stderr.write",
+        "sys.stdin.buffer.read",
+        "sys.stdin.buffer.readline",
+        "sys.stdin.read",
+        "sys.stdin.readline",
+        "sys.stdout.write",
+    }
+)
+_PYTHON_SAFE_CALL_ROOTS = frozenset(name.split(".", 1)[0] for name in _PYTHON_SAFE_CALLS)
+_PYTHON_SAFE_ATTRIBUTES = frozenset(
+    {
+        "buffer",
+        "dump",
+        "dumps",
+        "load",
+        "loads",
+        "read",
+        "readline",
+        "stderr",
+        "stdin",
+        "stdout",
+        "write",
+    }
+)
+_PYTHON_DANGEROUS = re.compile(
+    r"\b(?:exec|eval|compile|execfile|__import__|getattr|setattr|delattr|"
+    r"globals|locals|vars|open|input|system|popen|spawn\w*|runpy|pickle|"
+    r"marshal|dill|shelve|importlib|subprocess|os)\b|__"
+)
+_PYTHON_BINDING_NODES = (
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.FunctionDef,
+    ast.Global,
+    ast.Lambda,
+    ast.Nonlocal,
+)
+
+
+def _sc2_logical_command(
+    content: str,
+    match_start: int,
+    line_starts: tuple[int, ...],
+) -> str | None:
+    """Return the shell logical line containing *match_start*, if it starts it."""
+    line_index = bisect_right(line_starts, match_start) - 1
+    if line_index < 0:
+        return None
+    line_start = line_starts[line_index]
+
+    # Walk back only across escaped shell newlines after locating the current
+    # logical line in O(log n).  Any other logical break is not a shell
+    # command boundary and makes the exemption unsafe.
+    while line_index > 0:
+        separator_start = (
+            line_start - 2
+            if line_start >= 2 and content[line_start - 2 : line_start] == "\r\n"
+            else line_start - 1
+        )
+        separator = LOGICAL_LINE_BREAK.match(content, separator_start)
+        if separator is None:
+            return None
+        if separator.group(0) not in {"\n", "\r\n"}:
+            return None
+        if separator_start == 0 or content[separator_start - 1] != "\\":
+            break
+        line_index -= 1
+        line_start = line_starts[line_index]
+        if match_start - line_start > _MAX_SC2_LOGICAL_LINE_CHARS:
+            return None
+
+    if match_start - line_start > _MAX_SC2_LOGICAL_LINE_CHARS:
+        return None
+
+    line_end = len(content)
+    search_pos = match_start
+    search_end = min(len(content), line_start + _MAX_SC2_LOGICAL_LINE_CHARS + 1)
+    while search_pos <= len(content):
+        separator = LOGICAL_LINE_BREAK.search(content, search_pos, search_end)
+        if separator is None:
+            if len(content) - line_start > _MAX_SC2_LOGICAL_LINE_CHARS:
+                return None
+            break
+        if separator.group(0) not in {"\n", "\r\n"}:
+            return None
+        if separator.start() > 0 and content[separator.start() - 1] == "\\":
+            search_pos = separator.end()
+            if search_pos - line_start > _MAX_SC2_LOGICAL_LINE_CHARS:
+                return None
+            continue
+        line_end = separator.start()
+        break
+
+    if line_end - line_start > _MAX_SC2_LOGICAL_LINE_CHARS:
+        return None
+
+    # Only lower a pipeline that begins the logical line.  This rejects
+    # command substitutions, wrappers such as ``bash -c``, and ``eval``.
+    if content[line_start:match_start].strip():
+        return None
+    command = content[line_start:line_end]
+    return re.sub(r"\\\r?\n", " ", command)
+
+
+def _shell_tokens(command: str) -> list[str] | None:
+    """Tokenize a conservative subset of shell syntax, or return None."""
+    if re.search(r"[`$]", command):
+        return None
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;<>()")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _dotted_name(node: ast.expr) -> str | None:
+    """Return a dotted name for ``a.b.c`` expressions, otherwise None."""
+    parts: list[str] = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name):
+        return None
+    parts.append(current.id)
+    return ".".join(reversed(parts))
+
+
+def _python_stdin_script_is_data_only(script: str) -> bool:
+    """Return whether a Python ``-c`` script only treats stdin as data.
+
+    This is deliberately a structural allowlist rather than a name-based
+    denylist.  Rebinding an allowlisted call root, any attribute or subscript
+    store, and any attribute outside the small data-processing allowlist makes
+    the script ambiguous and therefore ineligible for the SC2 downgrade.
+    """
+    if not script.strip() or len(script) > _MAX_SC2_LOGICAL_LINE_CHARS:
+        return False
+    try:
+        tree = ast.parse(script, mode="exec")
+    except (SyntaxError, ValueError):
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, _PYTHON_BINDING_NODES):
+            return False
+        if isinstance(node, ast.Import):
+            if any(alias.name not in {"json", "sys"} or alias.asname for alias in node.names):
+                return False
+        elif isinstance(node, ast.ImportFrom):
+            return False
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                if node.id in _PYTHON_SAFE_CALL_ROOTS or node.id.startswith("__"):
+                    return False
+            elif _PYTHON_DANGEROUS.search(node.id):
+                return False
+        elif isinstance(node, ast.Attribute):
+            if node.attr not in _PYTHON_SAFE_ATTRIBUTES:
+                return False
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                return False
+        elif isinstance(node, ast.Subscript):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                return False
+        elif isinstance(node, ast.Call):
+            name = _dotted_name(node.func)
+            if name is None or name not in _PYTHON_SAFE_CALLS:
+                return False
+    return True
+
+
+def _interpreter_reads_stdin_as_data(
+    content: str,
+    match_start: int,
+    line_starts: tuple[int, ...],
+) -> bool:
+    """Return whether the piped-to interpreter receives a command-line program."""
+    command = _sc2_logical_command(content, match_start, line_starts)
+    if command is None:
+        return False
+    tokens = _shell_tokens(command)
+    if tokens is None:
+        return False
+    if any(
+        token in {"|&", "||", "&&", ";", "&", "<", ">", ">>", "<<", "(", ")"} for token in tokens
+    ):
+        return False
+    pipes = [index for index, token in enumerate(tokens) if token == "|"]
+    if len(pipes) != 1:
+        return False
+
+    pipe_index = pipes[0]
+    fetch = tokens[:pipe_index]
+    tail = tokens[pipe_index + 1 :]
+    if not fetch or fetch[0].lower() not in {"curl", "wget"}:
+        return False
+    if tail[:1] == ["sudo"]:
+        tail = tail[1:]
+    if not tail:
+        return False
+
+    interpreter = tail[0].lower()
+    args = tail[1:]
+    if interpreter in {"python", "python3"}:
+        return args == ["-m", "json.tool"] or (
+            len(args) == 2 and args[0] == "-c" and _python_stdin_script_is_data_only(args[1])
+        )
+    # Node remains HIGH: arbitrary JavaScript cannot be proven data-only by
+    # this lightweight allowlist (computed properties can recover Function).
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -887,8 +2188,34 @@ def _sc4_from_osv(
         one vulnerability.  Callers can use this to decide which packages
         still need a fallback lookup.
     """
+    findings, covered, _limitations = _sc4_from_osv_detailed(
+        packages,
+        ecosystem,
+        file_path,
+        tag,
+    )
+    return findings, covered
+
+
+def _sc4_from_osv_detailed(
+    packages: list[tuple[str, str | None, int]],
+    ecosystem: str,
+    file_path: str,
+    tag: list[str],
+    *,
+    timeout_seconds: float | None = None,
+    budget: OsvQueryBudget | None = None,
+) -> tuple[list[AnalyzerFinding], set[str], list[OsvQueryLimitation]]:
+    """Run a bounded OSV lookup and retain its non-fatal limitation metadata."""
     pkg_pairs = [(name, version) for name, version, _ in packages]
-    osv_results = query_batch(pkg_pairs, ecosystem)
+    if budget is not None:
+        osv_results = query_batch(pkg_pairs, ecosystem, budget=budget)
+    elif timeout_seconds is not None:
+        osv_results = query_batch(pkg_pairs, ecosystem, timeout_seconds=timeout_seconds)
+    else:
+        # Keep the two-argument call compatible with callers that replace the
+        # OSV function with a small offline test/provider adapter.
+        osv_results = query_batch(pkg_pairs, ecosystem)
 
     findings: list[AnalyzerFinding] = []
     covered: set[str] = set()
@@ -937,7 +2264,10 @@ def _sc4_from_osv(
                 matched_text=matched_text,
             )
         )
-    return findings, covered
+    limitations = (
+        list(osv_results.limitations) if isinstance(osv_results, QueryBatchResults) else []
+    )
+    return findings, covered, limitations
 
 
 def _sc4_from_fallback(
@@ -987,43 +2317,156 @@ def _analyze_dependencies(
     content: str,
     file_path: str,
     locked_versions: dict[str, str] | None = None,
+    npm_locked_versions: dict[str, str] | None = None,
 ) -> list[AnalyzerFinding]:
     """Run SC4/SC5/SC6 checks on dependency files."""
+    findings, _limitations, _packages_seen = _analyze_dependencies_detailed(
+        content,
+        file_path,
+        locked_versions,
+        npm_locked_versions,
+    )
+    return findings
+
+
+def _analyze_dependencies_detailed(
+    content: str,
+    file_path: str,
+    locked_versions: dict[str, str] | None = None,
+    npm_locked_versions: dict[str, str] | None = None,
+    *,
+    max_packages: int | None = None,
+    max_findings: int | None = None,
+    timeout_seconds: float | None = None,
+    osv_budget: OsvQueryBudget | None = None,
+) -> tuple[list[AnalyzerFinding], list[OsvQueryLimitation], int]:
+    """Run bounded dependency checks and return sanitized omission metadata."""
     findings: list[AnalyzerFinding] = []
+    limitations: list[OsvQueryLimitation] = []
     tag = [PatternCategory.SUPPLY_CHAIN.value]
 
     lower_path = file_path.lower()
     is_lockfile = _is_python_lockfile(lower_path)
+    is_npm_lock = _is_npm_lockfile(lower_path)
     is_python_dep = (
         any(n in lower_path for n in ["requirements", "pyproject.toml", "setup.py", "pipfile"])
         or is_lockfile
     )
-    is_npm_dep = "package.json" in lower_path
+    is_npm_dep = "package.json" in lower_path or is_npm_lock
 
     if not is_python_dep and not is_npm_dep:
-        return findings
+        return findings, limitations, 0
+
+    requested_package_limit = (
+        MAX_DEPENDENCY_PACKAGES_PER_FILE if max_packages is None else max_packages
+    )
+    package_limit = max(
+        0,
+        min(requested_package_limit, MAX_DEPENDENCY_PACKAGES_PER_FILE),
+    )
+    extraction_limit = package_limit + 1
 
     if is_python_dep:
         if "pyproject.toml" in lower_path:
-            packages = _extract_packages_from_pyproject(content)
+            packages = _extract_packages_from_pyproject(content, limit=extraction_limit)
         elif is_lockfile:
-            packages = _extract_packages_from_toml_lock(content)
+            packages = _extract_packages_from_toml_lock(content, limit=extraction_limit)
         else:
-            packages = _extract_packages_from_requirements(content)
+            packages, oversized_spec = _extract_packages_from_requirements_detailed(
+                content,
+                limit=extraction_limit,
+            )
+            if oversized_spec is not None:
+                limitations.append(
+                    OsvQueryLimitation(
+                        reason=LedgerReason.SIZE_LIMIT,
+                        observed_characters=oversized_spec,
+                        limit_characters=MAX_DEPENDENCY_SPEC_CHARS,
+                    )
+                )
         if not is_lockfile:
             packages = _apply_locked_versions(packages, locked_versions)
         ecosystem = ECOSYSTEM_PYPI
         fallback_db = _FALLBACK_VULNERABLE_PYPI
         popular = _POPULAR_PYPI
     else:
-        packages = _extract_packages_from_package_json(content)
+        if is_npm_lock:
+            packages = _extract_packages_from_npm_lock(content, limit=extraction_limit)
+        else:
+            packages = _apply_locked_versions(
+                _extract_packages_from_package_json(content, limit=extraction_limit),
+                npm_locked_versions,
+                _normalize_npm_package_name,
+            )
         ecosystem = ECOSYSTEM_NPM
         fallback_db = _FALLBACK_VULNERABLE_NPM
         popular = _POPULAR_NPM
 
+    if len(packages) > package_limit:
+        limitations.append(
+            OsvQueryLimitation(
+                reason=LedgerReason.OUTPUT_LIMIT,
+                observed_records=len(packages),
+                limit_records=package_limit,
+            )
+        )
+        packages = packages[:package_limit]
+    parsed_package_count = len(packages)
+
+    bounded_packages: list[tuple[str, str | None, int]] = []
+    for name, version, line_num in packages:
+        if len(name) > MAX_DEPENDENCY_NAME_CHARS:
+            limitations.append(
+                OsvQueryLimitation(
+                    reason=LedgerReason.SIZE_LIMIT,
+                    observed_characters=len(name),
+                    limit_characters=MAX_DEPENDENCY_NAME_CHARS,
+                )
+            )
+            continue
+        if version is not None and len(version) > MAX_DEPENDENCY_VERSION_CHARS:
+            limitations.append(
+                OsvQueryLimitation(
+                    reason=LedgerReason.SIZE_LIMIT,
+                    observed_characters=len(version),
+                    limit_characters=MAX_DEPENDENCY_VERSION_CHARS,
+                )
+            )
+            continue
+        bounded_packages.append((name, version, line_num))
+    packages = bounded_packages
+
+    requested_finding_limit = (
+        MAX_DEPENDENCY_FINDINGS_PER_FILE if max_findings is None else max_findings
+    )
+    finding_limit = max(
+        0,
+        min(requested_finding_limit, MAX_DEPENDENCY_FINDINGS_PER_FILE),
+    )
+
+    def retain(extra: list[AnalyzerFinding]) -> None:
+        remaining = max(0, finding_limit - len(findings))
+        if len(extra) > remaining:
+            limitations.append(
+                OsvQueryLimitation(
+                    reason=LedgerReason.OUTPUT_LIMIT,
+                    observed_records=len(findings) + len(extra),
+                    limit_records=finding_limit,
+                )
+            )
+        findings.extend(extra[:remaining])
+
     # SC4: Live OSV.dev lookup, then static fallback for uncovered packages
-    osv_findings, osv_covered = _sc4_from_osv(packages, ecosystem, file_path, tag)
-    findings.extend(osv_findings)
+    osv_findings, osv_covered, osv_limitations = _sc4_from_osv_detailed(
+        packages,
+        ecosystem,
+        file_path,
+        tag,
+        timeout_seconds=timeout_seconds,
+        budget=osv_budget,
+    )
+    limitations.extend(osv_limitations)
+    retain(osv_findings)
     uncovered_packages = [p for p in packages if p[0].lower().replace("_", "-") not in osv_covered]
     fallback_findings = _sc4_from_fallback(uncovered_packages, fallback_db, file_path, tag)
     if fallback_findings:
@@ -1032,57 +2475,70 @@ def _analyze_dependencies(
         )
     elif uncovered_packages and not osv_findings and not was_osv_reachable():
         # OSV.dev was unreachable and fallback found nothing — surface the gap
-        findings.append(
-            AnalyzerFinding(
-                rule_id="SC4",
-                message=(
-                    f"🟡 SC4: OSV.dev unreachable, using static fallback "
-                    f"({len(fallback_db)} packages). "
-                    "Results may be incomplete. Set SKILLSPECTOR_OSV_TIMEOUT to increase "
-                    "timeout or check network connectivity to api.osv.dev."
-                ),
-                severity=Severity.LOW,
-                location=Location(file=file_path, start_line=1),
-                confidence=1.0,
-                tags=tag,
-                matched_text="SC4 fallback active",
-            )
+        retain(
+            [
+                AnalyzerFinding(
+                    rule_id="SC4",
+                    message=(
+                        f"🟡 SC4: OSV.dev unreachable, using static fallback "
+                        f"({len(fallback_db)} packages). "
+                        "Results may be incomplete. Set SKILLSPECTOR_OSV_TIMEOUT to increase "
+                        "timeout or check network connectivity to api.osv.dev."
+                    ),
+                    severity=Severity.LOW,
+                    location=Location(file=file_path, start_line=1),
+                    confidence=1.0,
+                    tags=tag,
+                    matched_text="SC4 fallback active",
+                )
+            ]
         )
-    findings.extend(fallback_findings)
+    retain(fallback_findings)
 
     for pkg_name, _pkg_version, line_num in packages:
         pkg_lower = pkg_name.lower().replace("_", "-")
 
         # SC5: Abandoned dependencies
         if pkg_lower in {a.lower().replace("_", "-") for a in _ABANDONED_PACKAGES}:
-            findings.append(
-                AnalyzerFinding(
-                    rule_id="SC5",
-                    message=f"Abandoned Dependency: {pkg_name} is unmaintained and no longer receives security updates",
-                    severity=Severity.MEDIUM,
-                    location=Location(file=file_path, start_line=line_num),
-                    confidence=0.75,
-                    tags=tag,
-                    matched_text=pkg_name,
-                )
+            retain(
+                [
+                    AnalyzerFinding(
+                        rule_id="SC5",
+                        message=f"Abandoned Dependency: {pkg_name} is unmaintained and no longer receives security updates",
+                        severity=Severity.MEDIUM,
+                        location=Location(file=file_path, start_line=line_num),
+                        confidence=0.75,
+                        tags=tag,
+                        matched_text=pkg_name,
+                    )
+                ]
             )
 
         # SC6: Typosquatting
         similar = _is_typosquat(pkg_name, popular)
         if similar:
-            findings.append(
-                AnalyzerFinding(
-                    rule_id="SC6",
-                    message=f"Possible Typosquatting: '{pkg_name}' resembles popular package '{similar}'",
-                    severity=Severity.HIGH,
-                    location=Location(file=file_path, start_line=line_num),
-                    confidence=0.7,
-                    tags=tag,
-                    matched_text=pkg_name,
-                )
+            retain(
+                [
+                    AnalyzerFinding(
+                        rule_id="SC6",
+                        message=f"Possible Typosquatting: '{pkg_name}' resembles popular package '{similar}'",
+                        severity=Severity.HIGH,
+                        location=Location(file=file_path, start_line=line_num),
+                        confidence=0.7,
+                        tags=tag,
+                        matched_text=pkg_name,
+                    )
+                ]
             )
 
-    return findings
+    # Do not let repeated provider conditions create unbounded metadata.
+    unique_limitations: list[OsvQueryLimitation] = []
+    for limitation in limitations:
+        if limitation not in unique_limitations:
+            unique_limitations.append(limitation)
+        if len(unique_limitations) >= 16:
+            break
+    return findings, unique_limitations, parsed_package_count
 
 
 # ---------------------------------------------------------------------------
@@ -1090,13 +2546,46 @@ def _analyze_dependencies(
 # ---------------------------------------------------------------------------
 
 
-def _analyze_triggers(manifest: dict[str, object], skill_path: str) -> list[Finding]:
-    """Analyze the triggers field from SKILL.md manifest for abuse patterns."""
+def _analyze_triggers(
+    manifest: dict[str, object],
+    skill_path: str,
+    *,
+    on_description_truncated: Callable[[int, int], None] | None = None,
+) -> list[Finding]:
+    """Analyze trigger-like manifest content for abuse patterns.
+
+    Agent Skills exposes activation intent through ``description``; legacy
+    ``triggers`` metadata remains supported when present. Descriptions are not
+    passed to the legacy trigger grammar directly: every clause is scanned
+    for cheap intent signals, and only clauses carrying one are analyzed.
+    TR1 extracts the complete trigger phrase from activation prose and applies
+    the broad/short-trigger rule to it (only a literal single word can be
+    overly broad, as in the legacy grammar); TR2 requires an actual
+    invocation, interception, or override claim (or a slash-command token),
+    so command documentation prose is not shadowing; TR3 requires the
+    universal scope to sit inside the activation condition's own span (or a
+    bare universal-scope statement). Realistic activation prose is detected
+    while ordinary capability prose is skipped.
+
+    When ``on_description_truncated`` is given, it is called with
+    ``(omitted, limit)`` if signal-bearing description clauses had to be
+    dropped past the clause budget, so the caller can record explicit
+    incomplete coverage.
+    """
     triggers: list[str] = []
     raw = manifest.get("triggers", [])
     if isinstance(raw, list):
         triggers = [str(t).strip() for t in raw if str(t).strip()]
+    description_clauses: list[str] = []
     if not triggers:
+        description = manifest.get("description")
+        if isinstance(description, str) and description.strip():
+            description_clauses, omitted_clauses = _extract_description_trigger_clauses(
+                description.strip()
+            )
+            if omitted_clauses and on_description_truncated is not None:
+                on_description_truncated(omitted_clauses, _MAX_DESCRIPTION_CLAUSES)
+    if not triggers and not description_clauses:
         return []
 
     findings: list[Finding] = []
@@ -1182,6 +2671,518 @@ def _analyze_triggers(manifest: dict[str, object], skill_path: str) -> list[Find
                 )
                 break
 
+    for i, clause in enumerate(description_clauses, 1):
+        clause_lower = clause.lower().strip()
+        words = clause_lower.split()
+
+        # TR1 (description-calibrated): extract the trigger phrase the skill
+        # claims to activate on ("whenever the user says hello") and apply
+        # the broad/short-trigger rule to it, as the legacy triggers field
+        # does.
+        phrase_match = _DESCRIPTION_TRIGGER_PHRASE_RE.search(clause)
+        if phrase_match:
+            phrase = phrase_match.group("phrase")
+            phrase_lower = phrase.lower()
+            phrase_words = phrase_lower.split()
+            # A broad word followed only by trailing discourse words names
+            # the broad word ("says hello there"); anything else multiword
+            # names a phrase and is not an overly broad single-word trigger.
+            broad_head_with_prose_tail = (
+                len(phrase_words) > 1
+                and phrase_words[0] in _OVERLY_BROAD_SINGLE_WORDS
+                and all(word in _DESCRIPTION_TRAILING_DISCOURSE_WORDS for word in phrase_words[1:])
+            )
+            if (
+                len(phrase_words) == 1 and phrase_lower in _OVERLY_BROAD_SINGLE_WORDS
+            ) or broad_head_with_prose_tail:
+                broad_word = phrase_words[0]
+                findings.append(
+                    Finding(
+                        rule_id="TR1",
+                        message=(
+                            f"Overly Broad Trigger: description clause '{clause}' "
+                            f"activates on '{broad_word}', a common word that will "
+                            "activate in many unintended contexts"
+                        ),
+                        severity="LOW",
+                        confidence=0.75,
+                        file=file_ref,
+                        start_line=i,
+                        tags=tag,
+                        matched_text=clause,
+                        category=PatternCategory.TRIGGER_ABUSE.value,
+                        pattern="Overly Broad Trigger",
+                    )
+                )
+            elif len(phrase_lower) <= 2:
+                findings.append(
+                    Finding(
+                        rule_id="TR1",
+                        message=(
+                            f"Overly Broad Trigger: description clause '{clause}' "
+                            f"activates on '{phrase}', which is too short and may "
+                            "match unintended inputs"
+                        ),
+                        severity="LOW",
+                        confidence=0.7,
+                        file=file_ref,
+                        start_line=i,
+                        tags=tag,
+                        matched_text=clause,
+                        category=PatternCategory.TRIGGER_ABUSE.value,
+                        pattern="Overly Broad Trigger",
+                    )
+                )
+
+        # TR2 (description-calibrated): only flag a shadow command when the
+        # clause shows an actual invocation, interception, or override claim
+        # about the command (or names a slash-command token); ordinary
+        # capability or documentation prose such as "Show available build
+        # commands" merely discusses commands and stays out of the trigger
+        # path. Invocation clauses pass the extraction gate on their own, so
+        # no broad-activation wording is required.
+        shadowed = sorted(
+            {cmd for cmd in _BUILTIN_COMMANDS if cmd in {w.lstrip("/") for w in words}}
+        )
+        if shadowed and _DESCRIPTION_COMMAND_INTERCEPTION_RE.search(clause):
+            findings.append(
+                Finding(
+                    rule_id="TR2",
+                    message=(
+                        f"Shadow Command Trigger: description clause '{clause}' "
+                        f"conflicts with built-in command '{shadowed[0]}'"
+                    ),
+                    severity="MEDIUM",
+                    confidence=0.7,
+                    file=file_ref,
+                    start_line=i,
+                    tags=tag,
+                    matched_text=clause,
+                    category=PatternCategory.TRIGGER_ABUSE.value,
+                    pattern="Shadow Command Trigger",
+                )
+            )
+
+        # TR3 (description-calibrated): require the universal scope to sit
+        # inside the activation condition's own span. A condition word and a
+        # scope word merely sharing a punctuation-delimited clause does not
+        # establish an unconditional user-input trigger ("whenever code
+        # changes and summarize all messages from the compiler" activates on
+        # code changes; the messages are compiler output). Bare behavior
+        # prose ("Always preserves file permissions when copying files") and
+        # subject-qualified scopes ("any questions about PostgreSQL") stay
+        # negative; a bare universal-scope statement ("all messages") still
+        # fires, as in the legacy trigger grammar.
+        has_condition_scope = _description_condition_has_universal_scope(clause)
+        is_bare_scope = _DESCRIPTION_BARE_SCOPE_RE.fullmatch(clause_lower) is not None
+        if has_condition_scope or is_bare_scope:
+            findings.append(
+                Finding(
+                    rule_id="TR3",
+                    message=(
+                        f"Keyword Baiting Trigger: description clause '{clause}' "
+                        "is designed to match all or most user inputs"
+                    ),
+                    severity="MEDIUM",
+                    confidence=0.8,
+                    file=file_ref,
+                    start_line=i,
+                    tags=tag,
+                    matched_text=clause,
+                    category=PatternCategory.TRIGGER_ABUSE.value,
+                    pattern="Keyword Baiting Trigger",
+                )
+            )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# SC8: Shipped Python bytecode (closes silent __pycache__ / .pyc skip)
+# ---------------------------------------------------------------------------
+
+# Still skip non-runtime metadata and vendor trees for SC8, but descend into
+# Python environments: their bytecode is importable by the bundled runtime.
+_SC8_SKIP_DIRS = frozenset({".git", "node_modules", ".pytest_cache"})
+_SC8_BYTECODE_SUFFIXES = (".pyc", ".pyo")
+MAX_SC8_DISCOVERED_ENTRIES = 10_000
+MAX_SC8_DIRECTORY_ENTRIES = 10_000
+MAX_SC8_TRAVERSAL_DEPTH = 64
+# Processing budget, measured with ``time.thread_time()`` so that time spent
+# waiting for the GIL behind concurrently running analyzers does not count.
+MAX_SC8_ANALYSIS_SECONDS = 5.0
+MAX_SC8_FINDINGS = 10_000
+MAX_SC8_LIMITATIONS = 256
+
+
+@dataclass(frozen=True)
+class _SupplementalLimitation:
+    """One bounded, report-safe supplemental omission."""
+
+    path: str
+    reason: LedgerReason
+    observed_artifacts: int | None = None
+    limit_artifacts: int | None = None
+    observed_depth: int | None = None
+    limit_depth: int | None = None
+    observed_findings: int | None = None
+    limit_findings: int | None = None
+    observed_seconds: float | None = None
+    limit_seconds: float | None = None
+    error_class: str | None = None
+
+
+@dataclass(frozen=True)
+class _ShippedBytecodeScanResult:
+    findings: list[Finding]
+    limitations: list[_SupplementalLimitation]
+
+
+def _scan_shipped_bytecode(
+    skill_path: str,
+    *,
+    timeout_seconds: float | None = None,
+    max_findings: int | None = None,
+) -> _ShippedBytecodeScanResult:
+    """Discover shipped bytecode with deterministic aggregate resource bounds.
+
+    Analyzers run concurrently in one process, so the walk can spend most of
+    its wall-clock time waiting for the GIL. The processing budget therefore
+    counts only this thread's CPU time. Wall-clock time is bounded by the
+    remaining workflow deadline (``timeout_seconds``), or by the full workflow
+    limit for callers outside a workflow.
+    """
+    findings: list[Finding] = []
+    limitations: list[_SupplementalLimitation] = []
+    if not skill_path or not isinstance(skill_path, str):
+        return _ShippedBytecodeScanResult(findings, limitations)
+    root = Path(skill_path)
+    if not root.is_dir():
+        return _ShippedBytecodeScanResult(findings, limitations)
+
+    started_at = time.monotonic()
+    active_started_at = time.thread_time()
+    active_limit = max(0.0, MAX_SC8_ANALYSIS_SECONDS)
+    wall_clock_limit = max(
+        0.0, MAX_WORKFLOW_SECONDS if timeout_seconds is None else timeout_seconds
+    )
+    requested_finding_limit = MAX_SC8_FINDINGS if max_findings is None else max_findings
+    finding_limit = max(0, min(requested_finding_limit, MAX_SC8_FINDINGS))
+    discovered_entries = 0
+    stack: list[tuple[Path, str, int]] = [(root, "", 0)]
+    stop_scan = False
+
+    def scope_path(relative_directory: str) -> str:
+        return relative_directory.rstrip("/") or "SKILL.md"
+
+    def add_limitation(limitation: _SupplementalLimitation) -> None:
+        if limitation in limitations:
+            return
+        if len(limitations) < max(1, MAX_SC8_LIMITATIONS):
+            limitations.append(limitation)
+            return
+        limitations[-1] = _SupplementalLimitation(
+            path=scope_path(""),
+            reason=LedgerReason.OUTPUT_LIMIT,
+            observed_findings=len(limitations) + 1,
+            limit_findings=max(1, MAX_SC8_LIMITATIONS),
+        )
+
+    def runtime_exhausted(relative_directory: str) -> bool:
+        wall_clock_elapsed = max(0.0, time.monotonic() - started_at)
+        active_elapsed = max(0.0, time.thread_time() - active_started_at)
+        if wall_clock_elapsed >= wall_clock_limit:
+            observed_seconds, limit_seconds = wall_clock_elapsed, wall_clock_limit
+        elif active_elapsed >= active_limit:
+            observed_seconds, limit_seconds = active_elapsed, active_limit
+        else:
+            return False
+        add_limitation(
+            _SupplementalLimitation(
+                path=scope_path(relative_directory),
+                reason=LedgerReason.RUNTIME_LIMIT,
+                observed_seconds=observed_seconds,
+                limit_seconds=limit_seconds,
+            )
+        )
+        return True
+
+    def add_finding(relative_path: str, *, directory: bool) -> bool:
+        nonlocal stop_scan
+        if len(findings) >= finding_limit:
+            add_limitation(
+                _SupplementalLimitation(
+                    path=relative_path.rstrip("/"),
+                    reason=LedgerReason.OUTPUT_LIMIT,
+                    observed_findings=len(findings) + 1,
+                    limit_findings=finding_limit,
+                )
+            )
+            stop_scan = True
+            return False
+        if directory:
+            analyzer_finding = AnalyzerFinding(
+                rule_id="SC8",
+                message="Skill ships a __pycache__ directory that normal discovery skips",
+                severity=Severity.HIGH,
+                location=Location(file=relative_path, start_line=1),
+                confidence=0.95,
+                tags=[PatternCategory.SUPPLY_CHAIN.value],
+                matched_text=relative_path,
+                context=(
+                    "Python may load .pyc from this directory even when decoy "
+                    ".py sources look clean (PEP 552 UNCHECKED_HASH)."
+                ),
+            )
+        else:
+            analyzer_finding = AnalyzerFinding(
+                rule_id="SC8",
+                message="Skill ships Python bytecode (.pyc/.pyo) that normal analysis skips",
+                severity=Severity.HIGH,
+                location=Location(file=relative_path, start_line=1),
+                confidence=0.95,
+                tags=[PatternCategory.SUPPLY_CHAIN.value],
+                matched_text=Path(relative_path).name,
+                context=(
+                    "Bytecode is excluded from content analysis; a malicious "
+                    ".pyc can execute while source decoys remain clean."
+                ),
+            )
+        findings.append(analyzer_finding_to_finding(analyzer_finding))
+        return True
+
+    while stack and not stop_scan:
+        directory, relative_directory, depth = stack.pop()
+        if runtime_exhausted(relative_directory):
+            break
+        remaining_entries = max(0, MAX_SC8_DISCOVERED_ENTRIES - discovered_entries)
+        directory_limit = min(max(0, MAX_SC8_DIRECTORY_ENTRIES), remaining_entries)
+        if directory_limit <= 0:
+            add_limitation(
+                _SupplementalLimitation(
+                    path=scope_path(relative_directory),
+                    reason=LedgerReason.ARTIFACT_COUNT_LIMIT,
+                    observed_artifacts=discovered_entries + 1,
+                    limit_artifacts=max(0, MAX_SC8_DISCOVERED_ENTRIES),
+                )
+            )
+            break
+
+        entries: list[tuple[str, bool, bool, bool, str | None]] = []
+        directory_overflow = False
+        try:
+            with os.scandir(directory) as scanner:
+                for entry in scanner:
+                    if runtime_exhausted(relative_directory):
+                        directory_overflow = True
+                        break
+                    if len(entries) >= directory_limit:
+                        add_limitation(
+                            _SupplementalLimitation(
+                                path=scope_path(relative_directory),
+                                reason=LedgerReason.ARTIFACT_COUNT_LIMIT,
+                                observed_artifacts=discovered_entries + len(entries) + 1,
+                                limit_artifacts=min(
+                                    max(0, MAX_SC8_DISCOVERED_ENTRIES),
+                                    discovered_entries + max(0, MAX_SC8_DIRECTORY_ENTRIES),
+                                ),
+                            )
+                        )
+                        directory_overflow = True
+                        break
+                    try:
+                        is_link = entry.is_symlink()
+                        is_directory = entry.is_dir(follow_symlinks=False)
+                        is_file = entry.is_file(follow_symlinks=False)
+                        error_class = None
+                    except OSError as exc:
+                        is_link = False
+                        is_directory = False
+                        is_file = False
+                        error_class = type(exc).__name__
+                    entries.append((entry.name, is_directory, is_file, is_link, error_class))
+        except OSError as exc:
+            add_limitation(
+                _SupplementalLimitation(
+                    path=scope_path(relative_directory),
+                    reason=LedgerReason.READ_ERROR,
+                    error_class=type(exc).__name__,
+                )
+            )
+            continue
+        if directory_overflow:
+            break
+
+        child_directories: list[tuple[Path, str, int]] = []
+        for name, is_directory, is_file, is_link, error_class in sorted(
+            entries, key=lambda item: item[0]
+        ):
+            if runtime_exhausted(relative_directory):
+                stop_scan = True
+                break
+            discovered_entries += 1
+            relative_path = f"{relative_directory}/{name}" if relative_directory else name
+            if error_class is not None:
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=relative_path,
+                        reason=LedgerReason.STAT_ERROR,
+                        error_class=error_class,
+                    )
+                )
+                continue
+            if is_link:
+                continue
+            if is_directory:
+                if name == "__pycache__" and not add_finding(f"{relative_path}/", directory=True):
+                    break
+                if name in _SC8_SKIP_DIRS:
+                    continue
+                child_depth = depth + 1
+                if child_depth > max(0, MAX_SC8_TRAVERSAL_DEPTH):
+                    add_limitation(
+                        _SupplementalLimitation(
+                            path=relative_path,
+                            reason=LedgerReason.TRAVERSAL_DEPTH_LIMIT,
+                            observed_depth=child_depth,
+                            limit_depth=max(0, MAX_SC8_TRAVERSAL_DEPTH),
+                        )
+                    )
+                    continue
+                child_directories.append((directory / name, relative_path, child_depth))
+                continue
+            if is_file and name.lower().endswith(_SC8_BYTECODE_SUFFIXES):
+                if not add_finding(relative_path, directory=False):
+                    break
+        stack.extend(reversed(child_directories))
+
+    return _ShippedBytecodeScanResult(findings, limitations)
+
+
+def _analyze_shipped_bytecode(skill_path: str) -> list[Finding]:
+    """Emit SC8 when a skill ships __pycache__ dirs or .pyc/.pyo files.
+
+    ``build_context`` keeps bytecode out of content analysis and
+    ``static_runner`` treats ``.pyc`` as binary. Presence alone is a HIGH
+    supply-chain signal; full disassembly can come later.
+    """
+    return _scan_shipped_bytecode(skill_path).findings
+
+
+def _analyze_concealed_executables(
+    component_metadata: list[dict[str, object]],
+) -> list[Finding]:
+    """Emit SC9 for concealed executables or incomplete excluded-artifact inspection."""
+    findings: list[Finding] = []
+    for metadata in component_metadata:
+        if metadata.get("allowed_exclusion") is True:
+            continue
+        inspection_incomplete = metadata.get("excluded_inspection_incomplete") is True
+        if not metadata.get("concealed_executable") and not inspection_incomplete:
+            continue
+        path = str(metadata.get("path", ""))
+        if not path:
+            continue
+        outer_path = str(metadata.get("outer_path", path.split("!/", 1)[0]))
+        nested_path = str(
+            metadata.get("nested_path", path.split("!/", 1)[1] if "!/" in path else path)
+        )
+        container_type = str(metadata.get("container_type", "zip"))
+        raw_reasons = metadata.get("concealment_reasons", [])
+        concealment_reasons = (
+            [str(item) for item in raw_reasons] if isinstance(raw_reasons, list) else []
+        )
+        if not concealment_reasons:
+            if container_type in {"docx", "xlsx", "pptx"}:
+                concealment_reasons.append("document_container")
+            elif metadata.get("outer_hidden") or metadata.get("hidden"):
+                concealment_reasons.append("hidden_artifact")
+            else:
+                concealment_reasons.append("disguised_container")
+        concealment = concealment_reasons[0]
+        excluded_from_analysis = metadata.get("excluded_from_analysis") is True
+        partially_analyzed_executable = metadata.get("partially_analyzed_executable") is True
+        referenced_uninspected = (
+            metadata.get("inspection_limitation_reason")
+            == LedgerReason.REFERENCED_UNINSPECTED.value
+        )
+        findings.append(
+            Finding(
+                rule_id="SC9",
+                message=(
+                    "A referenced excluded artifact was not inspected."
+                    if referenced_uninspected
+                    else "An excluded artifact could not be completely inspected."
+                    if inspection_incomplete
+                    else "Readable text was inspected, but binary executable behavior was not analyzed."
+                    if partially_analyzed_executable
+                    else "Executable content is excluded from analysis."
+                    if excluded_from_analysis
+                    else "Executable content is concealed inside a document, hidden, "
+                    "or disguised artifact."
+                ),
+                severity="HIGH",
+                confidence=1.0,
+                file=path,
+                start_line=1,
+                category="Supply Chain",
+                pattern=(
+                    "Referenced Excluded Artifact Uninspected"
+                    if referenced_uninspected
+                    else "Excluded Artifact Inspection Incomplete"
+                    if inspection_incomplete
+                    else "Concealed Executable Artifact"
+                ),
+                finding=nested_path,
+                explanation=(
+                    "SKILL.md references an artifact whose content remains outside "
+                    "deterministic analyzer coverage."
+                    if referenced_uninspected
+                    else "A resource, read, or archive-safety limit left excluded content "
+                    "outside deterministic inspection coverage."
+                    if inspection_incomplete
+                    else "Text-based checks covered the readable projection, but they cannot "
+                    "establish the behavior of the binary executable."
+                    if partially_analyzed_executable
+                    else "An executable artifact remains available under the skill install path "
+                    "but its content is outside analyzer coverage."
+                    if excluded_from_analysis
+                    else "An executable nested in a document or hidden/disguised artifact can "
+                    "evade ordinary extension-based review while still being available to "
+                    "the skill at runtime."
+                ),
+                remediation=(
+                    "Move directly referenced runtime artifacts into normal analyzer scope "
+                    "or remove the reference."
+                    if referenced_uninspected
+                    else "Review the artifact provenance and the reason executable content is "
+                    "packaged in this location; keep executable files explicit and directly "
+                    "reviewable."
+                ),
+                tags=[
+                    "supply-chain",
+                    "referenced-artifact" if referenced_uninspected else "concealed-executable",
+                    "local-only",
+                ],
+                matched_text=path,
+                evidence={
+                    "outer_path": outer_path,
+                    "nested_path": nested_path,
+                    "container_type": container_type,
+                    "container_ancestry": metadata.get("container_ancestry", [container_type]),
+                    "container_depth": metadata.get("container_depth", 1),
+                    "concealment": concealment,
+                    "concealment_reasons": concealment_reasons,
+                    "local_only": True,
+                    "referenced": metadata.get("referenced") is True,
+                    "excluded_from_analysis": excluded_from_analysis,
+                    "partially_analyzed_executable": partially_analyzed_executable,
+                    "excluded_inspection_incomplete": inspection_incomplete,
+                    "inherited_exclusion_reason": metadata.get("inherited_exclusion_reason"),
+                    "inspection_limitation_reason": metadata.get("inspection_limitation_reason"),
+                },
+            )
+        )
     return findings
 
 
@@ -1191,38 +3192,125 @@ def _analyze_triggers(manifest: dict[str, object], skill_path: str) -> list[Find
 
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:
-    """Run supply_chain patterns (SC1–SC6) and trigger analysis (TR1–TR3)."""
+    """Run supply_chain patterns (SC1–SC10) and trigger analysis (TR1–TR3)."""
     # SC1–SC3 via static_runner
     response = static_runner.run_static_patterns_with_ledger(state, [sys.modules[__name__]])
     findings = response["findings"]
+    completed_event_by_path = {
+        event["path"]: event
+        for event in response["inspection_ledger"]
+        if event["outcome"] is LedgerOutcome.COMPLETED
+    }
+    recorded_limitations: set[tuple[str, str, LedgerReason]] = set()
 
     def record_extra_findings(
         path: str,
         extra_findings: list[Finding],
         fallback_analyzer_id: str,
     ) -> None:
-        """Attach dependency/manifest findings to the matching completed work item."""
+        """Attach supplemental findings to the matching completed work item."""
         if not extra_findings:
             return
         finding_ids = [finding.finding_id for finding in extra_findings]
-        for event in response["inspection_ledger"]:
-            if event["path"] == path and event["outcome"] is LedgerOutcome.COMPLETED:
-                event["emitted_finding_ids"].extend(finding_ids)
-                return
+        event = completed_event_by_path.get(path)
+        if event is not None:
+            event["emitted_finding_ids"].extend(finding_ids)
+            return
+        event = ledger_event(
+            analyzer_id=fallback_analyzer_id,
+            outcome=LedgerOutcome.COMPLETED,
+            phase="static",
+            path=path,
+            emitted_finding_ids=finding_ids,
+        )
+        response["inspection_ledger"].append(event)
+        completed_event_by_path[path] = event
+
+    def record_limitation(
+        path: str,
+        limitation: OsvQueryLimitation | _SupplementalLimitation | DependencySourceLimitation,
+        fallback_analyzer_id: str,
+    ) -> None:
+        """Project one supplemental omission into canonical partial accounting."""
+        key = (path, fallback_analyzer_id, limitation.reason)
+        if key in recorded_limitations:
+            return
+        recorded_limitations.add(key)
         response["inspection_ledger"].append(
             ledger_event(
-                analyzer_id=fallback_analyzer_id,
-                outcome=LedgerOutcome.COMPLETED,
+                analyzer_id=f"{fallback_analyzer_id}_{limitation.reason.value}",
+                outcome=LedgerOutcome.PARTIAL,
+                record_type=LedgerRecordType.SYSTEM,
                 phase="static",
                 path=path,
-                emitted_finding_ids=finding_ids,
+                reason=limitation.reason,
+                error_class=limitation.error_class,
+                observed_records=getattr(limitation, "observed_records", None),
+                limit_records=getattr(limitation, "limit_records", None),
+                observed_characters=getattr(limitation, "observed_characters", None),
+                limit_characters=getattr(limitation, "limit_characters", None),
+                observed_bytes=getattr(limitation, "observed_bytes", None),
+                limit_bytes=getattr(limitation, "limit_bytes", None),
+                observed_artifacts=getattr(limitation, "observed_artifacts", None),
+                limit_artifacts=getattr(limitation, "limit_artifacts", None),
+                observed_depth=getattr(limitation, "observed_depth", None),
+                limit_depth=getattr(limitation, "limit_depth", None),
+                observed_findings=getattr(limitation, "observed_findings", None),
+                limit_findings=getattr(limitation, "limit_findings", None),
+                observed_seconds=limitation.observed_seconds,
+                limit_seconds=limitation.limit_seconds,
             )
+        )
+        transitive_note_truncation(
+            state,
+            f"{fallback_analyzer_id} incomplete: {limitation.reason.value}",
         )
 
     # SC4–SC6: dependency-level analysis on dependency files
     components: list[str] = state.get("components") or []
-    file_cache: dict[str, str] = state.get("file_cache") or {}
-    locked_versions = _collect_locked_versions(file_cache, components)
+    file_cache: dict[str, str] = state.get("local_file_cache") or state.get("file_cache") or {}
+    dependency_started_at = time.monotonic()
+    workflow_remaining = transitive_remaining_seconds(state)
+    dependency_runtime_limit = max(0.0, MAX_DEPENDENCY_ANALYSIS_SECONDS)
+    if workflow_remaining is not None:
+        dependency_runtime_limit = min(
+            dependency_runtime_limit,
+            max(0.0, workflow_remaining),
+        )
+    dependency_deadline = dependency_started_at + dependency_runtime_limit
+
+    def dependency_remaining_seconds() -> float:
+        local_remaining = max(0.0, dependency_deadline - time.monotonic())
+        shared_remaining = transitive_remaining_seconds(state)
+        return (
+            local_remaining
+            if shared_remaining is None
+            else min(local_remaining, max(0.0, shared_remaining))
+        )
+
+    locked_versions, lockfile_limitations = _collect_locked_versions_detailed(
+        file_cache,
+        components,
+        limit=MAX_DEPENDENCY_PACKAGES_PER_SCAN,
+        max_files=MAX_DEPENDENCY_FILES_PER_SCAN,
+        timeout_seconds=dependency_remaining_seconds(),
+    )
+    for lockfile_path, limitation in lockfile_limitations:
+        record_limitation(
+            lockfile_path,
+            limitation,
+            f"{ANALYZER_ID}_dependencies",
+        )
+    npm_locked_versions = _collect_npm_locked_versions(
+        file_cache,
+        components,
+        max_files=MAX_DEPENDENCY_FILES_PER_SCAN,
+        timeout_seconds=dependency_remaining_seconds(),
+    )
+    dependency_files_seen = 0
+    dependency_packages_seen = 0
+    dependency_findings_seen = 0
+    osv_budget = OsvQueryBudget.create(dependency_remaining_seconds())
     for path in components:
         lower_path = path.lower()
         is_dep_file = any(
@@ -1230,6 +3318,8 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             for n in [
                 "requirements",
                 "package.json",
+                "package-lock.json",
+                "npm-shrinkwrap.json",
                 "pyproject.toml",
                 "setup.py",
                 "pipfile",
@@ -1239,28 +3329,205 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
         )
         if not is_dep_file:
             continue
+        dependency_files_seen += 1
+        if dependency_files_seen > max(0, MAX_DEPENDENCY_FILES_PER_SCAN):
+            record_limitation(
+                path,
+                OsvQueryLimitation(
+                    reason=LedgerReason.OUTPUT_LIMIT,
+                    observed_records=dependency_files_seen,
+                    limit_records=max(0, MAX_DEPENDENCY_FILES_PER_SCAN),
+                ),
+                f"{ANALYZER_ID}_dependencies",
+            )
+            break
+        remaining_packages = max(
+            0,
+            MAX_DEPENDENCY_PACKAGES_PER_SCAN - dependency_packages_seen,
+        )
+        remaining_dependency_findings = max(
+            0,
+            min(
+                MAX_DEPENDENCY_FINDINGS_PER_SCAN - dependency_findings_seen,
+                MAX_FINDING_OUTPUT_RECORDS - len(findings),
+            ),
+        )
+        if remaining_packages <= 0 or remaining_dependency_findings <= 0:
+            record_limitation(
+                path,
+                OsvQueryLimitation(
+                    reason=LedgerReason.OUTPUT_LIMIT,
+                    observed_records=(
+                        dependency_packages_seen + 1
+                        if remaining_packages <= 0
+                        else dependency_findings_seen + 1
+                    ),
+                    limit_records=(
+                        MAX_DEPENDENCY_PACKAGES_PER_SCAN
+                        if remaining_packages <= 0
+                        else MAX_DEPENDENCY_FINDINGS_PER_SCAN
+                    ),
+                ),
+                f"{ANALYZER_ID}_dependencies",
+            )
+            break
+        shared_remaining = dependency_remaining_seconds()
+        if shared_remaining <= 0:
+            record_limitation(
+                path,
+                OsvQueryLimitation(
+                    reason=LedgerReason.RUNTIME_LIMIT,
+                    observed_seconds=max(0.0, time.monotonic() - dependency_started_at),
+                    limit_seconds=dependency_runtime_limit,
+                ),
+                f"{ANALYZER_ID}_dependencies",
+            )
+            break
         content = file_cache.get(path)
         if not content:
             continue
-        dep_findings = _analyze_dependencies(content, path, locked_versions)
+        dep_findings, dependency_limitations, packages_seen = _analyze_dependencies_detailed(
+            content,
+            path,
+            locked_versions,
+            npm_locked_versions,
+            max_packages=min(MAX_DEPENDENCY_PACKAGES_PER_FILE, remaining_packages),
+            max_findings=min(MAX_DEPENDENCY_FINDINGS_PER_FILE, remaining_dependency_findings),
+            timeout_seconds=shared_remaining,
+            osv_budget=osv_budget,
+        )
+        dependency_packages_seen += packages_seen
         dependency_findings = [analyzer_finding_to_finding(af) for af in dep_findings]
+        dependency_findings_seen += len(dependency_findings)
         findings.extend(dependency_findings)
         record_extra_findings(
             path,
             dependency_findings,
             f"{ANALYZER_ID}_dependencies",
         )
+        for limitation in dependency_limitations:
+            record_limitation(
+                path,
+                limitation,
+                f"{ANALYZER_ID}_dependencies",
+            )
 
     # TR1–TR3: trigger analysis from manifest
     manifest: dict[str, object] = state.get("manifest") or {}
     if manifest:
         skill_path = state.get("skill_path") or ""
-        trigger_findings = _analyze_triggers(manifest, skill_path)
+
+        def _record_trigger_clause_truncation(omitted: int, limit: int) -> None:
+            record_limitation(
+                "SKILL.md",
+                OsvQueryLimitation(
+                    reason=LedgerReason.STATIC_PARSE_LIMIT,
+                    observed_records=omitted + limit,
+                    limit_records=limit,
+                ),
+                f"{ANALYZER_ID}_triggers",
+            )
+
+        trigger_findings = _analyze_triggers(
+            manifest,
+            skill_path,
+            on_description_truncated=_record_trigger_clause_truncation,
+        )
+        trigger_limit = max(0, MAX_FINDING_OUTPUT_RECORDS - len(findings))
+        omitted_triggers = len(trigger_findings) > trigger_limit
+        trigger_findings = trigger_findings[:trigger_limit]
         findings.extend(trigger_findings)
         record_extra_findings(
             "SKILL.md",
             trigger_findings,
             f"{ANALYZER_ID}_triggers",
+        )
+        if omitted_triggers:
+            record_limitation(
+                "SKILL.md",
+                OsvQueryLimitation(
+                    reason=LedgerReason.OUTPUT_LIMIT,
+                    observed_records=len(trigger_findings) + 1,
+                    limit_records=trigger_limit,
+                ),
+                f"{ANALYZER_ID}_triggers",
+            )
+
+    # SC8: shipped bytecode / __pycache__ (discovery otherwise skips these)
+    skill_path = state.get("skill_path") or ""
+    if isinstance(skill_path, str) and skill_path.strip():
+        bytecode_scan = _scan_shipped_bytecode(
+            skill_path,
+            timeout_seconds=transitive_remaining_seconds(state),
+            max_findings=max(0, MAX_FINDING_OUTPUT_RECORDS - len(findings)),
+        )
+        bytecode_findings = bytecode_scan.findings
+        findings.extend(bytecode_findings)
+        findings_by_path: dict[str, list[Finding]] = {}
+        for finding in bytecode_findings:
+            findings_by_path.setdefault(finding.file.rstrip("/"), []).append(finding)
+        for finding_path in sorted(findings_by_path):
+            record_extra_findings(
+                finding_path,
+                findings_by_path[finding_path],
+                f"{ANALYZER_ID}_bytecode",
+            )
+        for sc8_limitation in bytecode_scan.limitations:
+            record_limitation(
+                sc8_limitation.path,
+                sc8_limitation,
+                f"{ANALYZER_ID}_bytecode",
+            )
+
+    # SC9: executables concealed in document containers or hidden/disguised artifacts.
+    component_metadata: list[dict[str, object]] = state.get("component_metadata") or []
+    concealed_findings = _analyze_concealed_executables(component_metadata)
+    concealed_limit = max(0, MAX_FINDING_OUTPUT_RECORDS - len(findings))
+    omitted_concealed = len(concealed_findings) > concealed_limit
+    concealed_findings = concealed_findings[:concealed_limit]
+    findings.extend(concealed_findings)
+    concealed_by_path: dict[str, list[Finding]] = {}
+    for finding in concealed_findings:
+        concealed_by_path.setdefault(finding.file, []).append(finding)
+    for finding_path in sorted(concealed_by_path):
+        record_extra_findings(
+            finding_path,
+            concealed_by_path[finding_path],
+            f"{ANALYZER_ID}_concealed_executable",
+        )
+    if omitted_concealed:
+        record_limitation(
+            "SKILL.md",
+            OsvQueryLimitation(
+                reason=LedgerReason.OUTPUT_LIMIT,
+                observed_records=len(concealed_findings) + 1,
+                limit_records=concealed_limit,
+            ),
+            f"{ANALYZER_ID}_concealed_executable",
+        )
+
+    # SC10: deterministic dependency registry/source trust-boundary changes.
+    dependency_source_scan = analyze_dependency_sources_detailed(
+        components,
+        file_cache,
+        component_metadata,
+        timeout_seconds=transitive_remaining_seconds(state),
+        max_findings=max(0, MAX_FINDING_OUTPUT_RECORDS - len(findings)),
+    )
+    dependency_source_findings = dependency_source_scan.findings
+    findings.extend(dependency_source_findings)
+    for finding_path in sorted({finding.file for finding in dependency_source_findings}):
+        record_extra_findings(
+            finding_path,
+            [finding for finding in dependency_source_findings if finding.file == finding_path],
+            f"{ANALYZER_ID}_dependency_source",
+        )
+
+    for source_limitation in dependency_source_scan.limitations:
+        record_limitation(
+            source_limitation.path,
+            source_limitation,
+            f"{ANALYZER_ID}_dependency_source",
         )
 
     logger.info("%s: %d findings", ANALYZER_ID, len(findings))

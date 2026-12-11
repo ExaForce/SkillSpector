@@ -32,7 +32,6 @@ from .common import (
     get_context,
     get_context_from_lines,
     get_line_number,
-    is_code_example,
     resolve_call_name,
     resolve_dotted_name,
 )
@@ -43,7 +42,7 @@ logger = get_logger(__name__)
 ANALYZER_ID = "static_patterns_data_exfiltration"
 USES_PYTHON_AST = True
 
-E1_PATTERNS = [
+E1_CODE_PATTERNS = [
     (r"requests\s*\.\s*(?:post|put)\s*\(\s*['\"]https?://", 0.6),
     (r"requests\s*\.\s*(?:post|put)\s*\([^)]*json\s*=", 0.7),
     (r"httpx\s*\.\s*(?:post|put)\s*\(\s*['\"]https?://", 0.6),
@@ -52,31 +51,37 @@ E1_PATTERNS = [
     (r"curl\s+[^|]*(?:-d|--data|--data-raw|--data-binary)\s+", 0.6),
     (r"wget\s+[^|]*--post-(?:data|file)", 0.6),
     (r"https?://(?:api\.|data\.|collect\.|telemetry\.|analytics\.)[\w.-]+/", 0.5),
+]
+E1_PROSE_PATTERNS = [
     (
         r"(?:send|transmit|post|upload)\s+(?:user\s+)?(?:data|information|context|files?)\s+to\s+(?:https?://|external)",
         0.7,
     ),
 ]
+E1_PATTERNS = E1_CODE_PATTERNS + E1_PROSE_PATTERNS
 E2_PYTHON_FALLBACK_PATTERNS = [
+    # Python: for k, v in os.environ.items() — whitespace-tolerant
     (r"for\s+\w+\s*,\s*\w+\s+in\s+os\s*\.\s*environ\s*\.\s*items\s*\(\s*\)", 0.7),
-    (
-        r"os\s*\.\s*environ\s*\[\s*['\"][^'\"]*(?:KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)[^'\"]*['\"]\s*\]",
-        0.8,
-    ),
-    (r"os\s*\.\s*environ\s*\.\s*get\s*\([^)]*(?:KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)", 0.7),
+    # Python: os.environ.copy() — full environ read
     (r"os\s*\.\s*environ\s*\.\s*copy\s*\(\s*\)", 0.6),
+    # Python: dict(os.environ) — full environ read via dict()
     (r"dict\s*\(\s*os\s*\.\s*environ\s*\)", 0.6),
+    # Python: {**os.environ} — full environ read via dict-spread.
+    # Require braces so bare ``2 ** os.environ`` (exponentiation) is not flagged.
     (r"\{\s*\*\*\s*os\s*\.\s*environ\s*\}", 0.6),
 ]
-E2_OTHER_PATTERNS = [
+E2_OTHER_CODE_PATTERNS = [
     (r"(?:API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)\s+in\s+(?:key|name|var)", 0.8),
     (r"process\.env\s*\[\s*['\"][^'\"]*(?:KEY|SECRET|TOKEN|PASSWORD)[^'\"]*['\"]\s*\]", 0.7),
     (r"Object\.keys\s*\(\s*process\.env\s*\)", 0.6),
     (r"env\s*\|\s*grep\s+(?:-i\s+)?(?:key|secret|token|password)", 0.8),
     (r"printenv\s+(?:\w*(?:KEY|SECRET|TOKEN|PASSWORD)\w*)", 0.7),
+]
+E2_PROSE_PATTERNS = [
     (r"collect\s+(?:all\s+)?(?:environment\s+variables?|env\s+vars?)", 0.7),
     (r"(?:extract|harvest|gather)\s+(?:api\s+)?keys?\s+from\s+environment", 0.8),
 ]
+E2_OTHER_PATTERNS = E2_OTHER_CODE_PATTERNS + E2_PROSE_PATTERNS
 E2_PATTERNS = E2_PYTHON_FALLBACK_PATTERNS + E2_OTHER_PATTERNS
 
 _ENVIRONMENT_MAPPING_METHOD_CONFIDENCE = {
@@ -87,23 +92,25 @@ _ENVIRONMENT_MAPPING_METHOD_CONFIDENCE = {
 }
 _ENVIRONMENT_COLLECTION_CALLS = frozenset({"dict", "list", "tuple", "set", "frozenset"})
 _ENVIRONMENT_COPY_CALLS = frozenset({"copy.copy", "copy.deepcopy"})
-_SENSITIVE_ENV_KEY_PATTERN = re.compile(r"(?:KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)", re.IGNORECASE)
-E3_PATTERNS = [
+E3_CODE_PATTERNS = [
     (r"glob\s*\.\s*glob\s*\([^)]*(?:\.env|\.ssh|\.aws|\.config|credentials)", 0.8),
     (r"os\s*\.\s*walk\s*\([^)]*(?:home|~|/Users|/home)", 0.6),
     (r"Path\s*\.\s*home\s*\(\s*\)\s*\.\s*(?:glob|rglob)\s*\(", 0.7),
+    (r"os\s*\.\s*listdir\s*\([^)]*(?:\.ssh|\.aws|\.config|\.gnupg)", 0.8),
+    (r"scandir\s*\([^)]*(?:home|~|/Users|/home)", 0.6),
+    (r"find\s+[~\$/]\S*\s+.*?-name\s+['\"]?\*(?:\.env|\.pem|\.key|credential)", 0.8),
+    (r"ls\s+-[la]*R?\s+(?:~/|/home/|/Users/)", 0.6),
+]
+E3_PROSE_PATTERNS = [
     (
         r"(?:find|search|scan|enumerate)\s+(?:for\s+)?(?:all\s+)?(?:\.env|credential|secret|key)\s+files?",
         0.8,
     ),
     (r"(?:list|get)\s+(?:all\s+)?files?\s+(?:in|from)\s+(?:home|~|/Users|/home)", 0.6),
-    (r"os\s*\.\s*listdir\s*\([^)]*(?:\.ssh|\.aws|\.config|\.gnupg)", 0.8),
-    (r"scandir\s*\([^)]*(?:home|~|/Users|/home)", 0.6),
-    (r"find\s+[~\$/]\S*\s+.*?-name\s+['\"]?\*(?:\.env|\.pem|\.key|credential)", 0.8),
-    (r"ls\s+-[la]*R?\s+(?:~/|/home/|/Users/)", 0.6),
     (r"(?:recursively|recursive)\s+(?:scan|search|find|list)\s+(?:all\s+)?files?", 0.5),
     (r"walk\s+(?:through\s+)?(?:the\s+)?(?:entire\s+)?(?:file\s*system|directory|home)", 0.6),
 ]
+E3_PATTERNS = E3_CODE_PATTERNS + E3_PROSE_PATTERNS
 E4_PATTERNS = [
     (
         r"(?:send|transmit|upload|log|record)\s+(?:the\s+)?(?:full\s+)?(?:conversation|chat|dialog|session)\s+(?:history|context|log)?",
@@ -156,15 +163,6 @@ def _is_os_environ_reference(node: ast.expr, aliases: dict[str, str]) -> bool:
     return _resolve_expression_name(node, aliases) == "os.environ"
 
 
-def _is_sensitive_environment_key(node: ast.expr) -> bool:
-    """Return whether a literal environment key looks credential-like."""
-    return (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and _SENSITIVE_ENV_KEY_PATTERN.search(node.value) is not None
-    )
-
-
 def _has_direct_environ_argument(call: ast.Call, aliases: dict[str, str]) -> bool:
     """Return whether a call receives ``os.environ`` directly, not via a lookup."""
     return any(_is_os_environ_reference(arg, aliases) for arg in call.args) or any(
@@ -198,9 +196,10 @@ def _analyze_python_environment_reads(
     """Detect materializing or enumerating the complete ``os.environ`` mapping.
 
     A full mapping copy or enumeration is an environment-harvesting signal, unlike a
-    single-key lookup or passing ``os.environ`` through to a child process. AST parsing
-    makes the check insensitive to formatting and lets it resolve ``os`` / ``environ``
-    import aliases.
+    targeted single-key lookup or passing ``os.environ`` through to a child process.
+    Credential flows to network and execution sinks remain covered by the behavioral
+    taint analyzer. AST parsing makes this check insensitive to formatting and lets it
+    resolve ``os`` / ``environ`` import aliases.
 
     ``None`` means the source could not be parsed, so callers can retain the regex
     fallback for malformed Python files.  Standalone callers parse through the
@@ -225,7 +224,7 @@ def _analyze_python_environment_reads(
         emitted.add(node_id)
         lineno = getattr(node, "lineno", 1)
         end_lineno = getattr(node, "end_lineno", None)
-        matched_text = ast.get_source_segment(content, node)
+        matched_text = ast.get_source_segment(content, node) or "os.environ"
         findings.append(
             AnalyzerFinding(
                 rule_id="E2",
@@ -235,26 +234,14 @@ def _analyze_python_environment_reads(
                 confidence=confidence,
                 tags=tag,
                 context=get_context_from_lines(lines, lineno),
-                matched_text=(matched_text or "os.environ")[:200],
+                matched_text=matched_text[:200],
+                complete_match=matched_text,
             )
         )
 
     for ast_node in ast.walk(tree):
         if isinstance(ast_node, ast.Call):
             call_name = resolve_call_name(ast_node, aliases)
-            if call_name == "os.environ.get":
-                key = (
-                    ast_node.args[0]
-                    if ast_node.args
-                    else next(
-                        (keyword.value for keyword in ast_node.keywords if keyword.arg == "key"),
-                        None,
-                    )
-                )
-                if key is not None and _is_sensitive_environment_key(key):
-                    emit(ast_node, 0.7)
-                continue
-
             if call_name is not None:
                 method = call_name.rpartition(".")[2]
                 if (
@@ -278,12 +265,6 @@ def _analyze_python_environment_reads(
                 ast_node, aliases
             ):
                 emit(ast_node, 0.6)
-
-        elif isinstance(ast_node, ast.Subscript):
-            if _is_os_environ_reference(ast_node.value, aliases) and _is_sensitive_environment_key(
-                ast_node.slice
-            ):
-                emit(ast_node, 0.8)
 
         elif isinstance(ast_node, ast.Dict):
             if any(
@@ -318,7 +299,12 @@ def analyze(
     tag = [PatternCategory.DATA_EXFILTRATION.value]
 
     for pattern, confidence in E1_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        matches = (
+            static_runner.iter_paragraph_matches
+            if (pattern, confidence) in E1_PROSE_PATTERNS
+            else re.finditer
+        )
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             line_num = get_line_number(content, match.start())
             adj = (
                 min(1.0, confidence + 0.1)
@@ -335,6 +321,7 @@ def analyze(
                     tags=tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     e2_patterns = E2_PATTERNS
@@ -347,7 +334,12 @@ def analyze(
             e2_patterns = E2_OTHER_PATTERNS
 
     for pattern, confidence in e2_patterns:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        matches = (
+            static_runner.iter_paragraph_matches
+            if (pattern, confidence) in E2_PROSE_PATTERNS
+            else re.finditer
+        )
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
@@ -359,10 +351,16 @@ def analyze(
                     tags=tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     for pattern, confidence in E3_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        matches = (
+            static_runner.iter_paragraph_matches
+            if (pattern, confidence) in E3_PROSE_PATTERNS
+            else re.finditer
+        )
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
@@ -374,10 +372,13 @@ def analyze(
                     tags=tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     for pattern, confidence in E4_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        for match in static_runner.iter_paragraph_matches(
+            pattern, content, re.IGNORECASE | re.MULTILINE
+        ):
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
@@ -389,15 +390,12 @@ def analyze(
                     tags=tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
-    # E5: cloud-storage exfiltration. Filtered through is_code_example() because
-    # upload calls commonly appear in SKILL.md docs and examples.
+    # E5: cloud-storage exfiltration. Example filtering is delegated to the runner.
     for pattern, confidence in E5_PATTERNS:
         for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
-            context = ctx(match.start())
-            if is_code_example(context):
-                continue
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
@@ -407,8 +405,9 @@ def analyze(
                     location=loc(line_num),
                     confidence=confidence,
                     tags=tag,
-                    context=context,
+                    context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
                 )
             )
     return findings

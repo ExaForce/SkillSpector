@@ -17,8 +17,9 @@
 
 Credentials are resolved in this order:
     1. The active provider (see :mod:`skillspector.providers`):
-       - CLI providers (``claude_cli``, ``codex_cli``, ``gemini_cli``): use
-         ``is_available()`` and ``complete()`` — no API key needed.
+       - CLI providers (``claude_cli``, ``codex_cli``, ``gemini_cli``,
+         ``opencode_cli``): use ``is_available()`` and ``complete()`` — no
+         API key needed.
        - HTTP providers (``anthropic``, ``openai``, ``nv_build``): read their
          respective credential env vars and supply a base URL.
     2. ``OPENAI_API_KEY`` / ``OPENAI_BASE_URL`` (the langchain-openai
@@ -37,17 +38,26 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import os
 import threading
 import weakref
 from collections.abc import Coroutine
 from typing import Any, NoReturn
 
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from skillspector.inference_usage import InferenceUsageCollector, provider_name
+from skillspector.inference_usage import (
+    InferenceUsageCollector,
+    chat_model_controls,
+    chat_model_requested_controls,
+    provider_name,
+)
 from skillspector.model_info import get_max_input_tokens, get_max_output_tokens
 from skillspector.providers import (
+    UnknownProviderError,
     create_chat_model,
     create_chat_model_with_provider,
     get_active_provider,
@@ -126,12 +136,16 @@ def _resolve_default_chat_model() -> str:
 def is_llm_available() -> tuple[bool, str | None]:
     """Return ``(available, error_message)`` describing LLM availability.
 
-    CLI providers (``claude_cli``, ``codex_cli``, ``gemini_cli``) are checked
-    through their ``is_available()`` method first.  Other providers probe the
-    same native chat-model path used by :func:`get_chat_model`; unbound HTTP
-    providers keep the credential-resolution and OpenAI fallback path.
+    CLI providers (``claude_cli``, ``codex_cli``, ``gemini_cli``,
+    ``opencode_cli``) are checked through their ``is_available()`` method
+    first. Other providers probe the same native chat-model path used by
+    :func:`get_chat_model`; unbound HTTP providers keep the
+    credential-resolution and OpenAI fallback path.
     """
-    provider = get_active_provider()
+    try:
+        provider = get_active_provider()
+    except UnknownProviderError as exc:
+        return False, str(exc)
     if has_cli_capability(provider):
         return provider.is_available()  # type: ignore[attr-defined]
 
@@ -178,6 +192,10 @@ class _AgentCLIMessage:
         self.content = content
 
 
+class StructuredOutputParseError(ValueError):
+    """Raised when a structured-output response does not contain a JSON object."""
+
+
 def _extract_json_object(raw: str) -> dict:
     """Extract a single JSON object from a CLI model's text response.
 
@@ -206,7 +224,39 @@ def _extract_json_object(raw: str) -> dict:
                 return obj
         except json.JSONDecodeError:
             pass
-    raise ValueError(f"could not extract a JSON object from CLI response: {raw[:200]!r}")
+    raise StructuredOutputParseError(
+        f"could not extract a JSON object from CLI response: {raw[:200]!r}"
+    )
+
+
+def _complete_agent_cli(
+    provider: object,
+    prompt: str,
+    *,
+    model: str,
+    max_output_tokens: int,
+    timeout: float | None,
+) -> str:
+    """Call a CLI provider without breaking the original extension protocol.
+
+    ``AgentCLICapable`` originally exposed no ``timeout`` keyword. Preserve
+    that call shape for ordinary scans, while forwarding an explicit deadline
+    to providers used by bounded scan paths. Legacy providers therefore keep
+    working for existing flows and fail closed if selected for a new flow that
+    requires deadline support.
+    """
+    if timeout is None:
+        return provider.complete(  # type: ignore[attr-defined,no-any-return]
+            prompt,
+            model=model,
+            max_output_tokens=max_output_tokens,
+        )
+    return provider.complete(  # type: ignore[attr-defined,no-any-return]
+        prompt,
+        model=model,
+        max_output_tokens=max_output_tokens,
+        timeout=timeout,
+    )
 
 
 class _StructuredAgentCLIModel:
@@ -216,10 +266,10 @@ class _StructuredAgentCLIModel:
     ``complete()``, then parses and validates the response into *schema*.
     """
 
-    def __init__(self, provider: object, model: str, max_output_tokens: int, schema: type) -> None:
-        self._provider = provider
-        self._model = model
-        self._max_output_tokens = max_output_tokens
+    def __init__(self, owner: AgentCLIChatModel, schema: type) -> None:
+        # Read transport settings through the owner so a structured wrapper does not pin the
+        # deadline it happened to be created with.
+        self._owner = owner
         self._schema = schema
 
     def _augment(self, prompt: str) -> str:
@@ -233,10 +283,12 @@ class _StructuredAgentCLIModel:
 
     def _complete(self, prompt: str) -> str:
         """Return provider output before structured parsing begins."""
-        return self._provider.complete(  # type: ignore[attr-defined,no-any-return]
+        return _complete_agent_cli(
+            self._owner._provider,
             self._augment(prompt),
-            model=self._model,
-            max_output_tokens=self._max_output_tokens,
+            model=self._owner._model,
+            max_output_tokens=self._owner._max_output_tokens,
+            timeout=self._owner._timeout,
         )
 
     def invoke(self, prompt: str) -> object:
@@ -276,10 +328,13 @@ class AgentCLIChatModel:
     message rather than a confusing ``AttributeError``.
     """
 
-    def __init__(self, provider: object, model: str, max_output_tokens: int) -> None:
+    def __init__(
+        self, provider: object, model: str, max_output_tokens: int, timeout: float | None = None
+    ) -> None:
         self._provider = provider
         self._model = model
         self._max_output_tokens = max_output_tokens
+        self._timeout = timeout
 
     def batch(self, *args: object, **kwargs: object) -> NoReturn:
         raise NotImplementedError(
@@ -294,29 +349,217 @@ class AgentCLIChatModel:
         )
 
     def invoke(self, prompt: str) -> _AgentCLIMessage:
-        text = self._provider.complete(  # type: ignore[attr-defined]
+        text = _complete_agent_cli(
+            self._provider,
             prompt,
             model=self._model,
             max_output_tokens=self._max_output_tokens,
+            timeout=self._timeout,
         )
         return _AgentCLIMessage(text)
 
     async def ainvoke(self, prompt: str) -> _AgentCLIMessage:
         return await asyncio.to_thread(self.invoke, prompt)
 
-    def with_structured_output(self, schema: type) -> _StructuredAgentCLIModel:
-        return _StructuredAgentCLIModel(
-            self._provider, self._model, self._max_output_tokens, schema
+    def with_structured_output(
+        self, schema: type, method: str | None = None
+    ) -> _StructuredAgentCLIModel:
+        del method  # Agent CLI adapters always validate the response against the schema.
+        return _StructuredAgentCLIModel(self, schema)
+
+    def set_timeout(self, timeout: float | None) -> None:
+        """Retarget this adapter, and its structured wrappers, at a new deadline."""
+        self._timeout = timeout
+
+
+STRUCTURED_OUTPUT_METHODS = ("function_calling", "json_schema")
+
+
+def structured_output_kwargs(
+    model: str,
+    provider: object | None = None,
+    *,
+    preferred_method: str | None = None,
+) -> dict[str, str]:
+    """Keyword arguments for ``with_structured_output`` when binding a schema for *model*.
+
+    ``SKILLSPECTOR_STRUCTURED_OUTPUT_METHOD`` wins, then the active provider's
+    ``structured_output_method(model)`` hint, then an analyzer preference, else
+    LangChain's default (no kwargs).
+
+    Raises:
+        ValueError: when the environment override or preference is not a known method.
+    """
+    if preferred_method is not None and preferred_method not in STRUCTURED_OUTPUT_METHODS:
+        raise ValueError(
+            "preferred structured output method must be one of "
+            f"{', '.join(STRUCTURED_OUTPUT_METHODS)}; got {preferred_method!r}"
         )
+    override = os.environ.get("SKILLSPECTOR_STRUCTURED_OUTPUT_METHOD", "").strip().lower()
+    if override:
+        if override not in STRUCTURED_OUTPUT_METHODS:
+            raise ValueError(
+                "SKILLSPECTOR_STRUCTURED_OUTPUT_METHOD must be one of "
+                f"{', '.join(STRUCTURED_OUTPUT_METHODS)}; got {override!r}"
+            )
+        return {"method": override}
+    if provider is None:
+        provider = get_active_provider()
+    hint = getattr(provider, "structured_output_method", None)
+    method = hint(model) if callable(hint) else None
+    if method:
+        return {"method": method}
+    method = preferred_method
+    return {"method": method} if method else {}
 
 
-def get_chat_model(model: str | None = None) -> BaseChatModel | AgentCLIChatModel:
+def bind_structured_output(
+    llm: object,
+    schema: type,
+    model: str,
+    provider: object | None = None,
+    *,
+    preferred_method: str | None = None,
+) -> object:
+    """``llm.with_structured_output(schema)`` with the method *model* needs.
+
+    A chat model restricted to ``toolChoice`` ``auto`` (Bedrock models that
+    reject a forced tool call, or a ``ChatOpenAI`` with ``tool_choice``
+    disabled) and bound with a tool method gets the tool call asked for in
+    the prompt, and a prose answer raises :class:`StructuredOutputParseError`,
+    which the analyzers retry like any other malformed structured response.
+    """
+    kwargs = structured_output_kwargs(model, provider, preferred_method=preferred_method)
+    unforced = _binds_unforced_tool_call(llm, kwargs.get("method"))
+    include_raw = isinstance(llm, BaseChatModel) and (
+        unforced or kwargs.get("method") == "function_calling"
+    )
+    binding_kwargs: dict[str, Any] = dict(kwargs)
+    if include_raw:
+        # Native parsers may silently keep only the first tool call. Retain the
+        # raw message so validation can reject extra or invalid calls instead.
+        binding_kwargs["include_raw"] = True
+    structured = llm.with_structured_output(schema, **binding_kwargs)  # type: ignore[attr-defined]
+    if unforced:
+        return _require_tool_call(structured, schema, include_raw=include_raw)
+    if kwargs.get("method") == "function_calling" and not isinstance(
+        structured, _StructuredAgentCLIModel
+    ):
+        return _validate_tool_call_result(structured, schema, include_raw=include_raw)
+    return structured
+
+
+def _binds_unforced_tool_call(llm: object, method: str | None) -> bool:
+    """``True`` when *method* binds the schema as a tool *llm* is not forced to call.
+
+    ``ChatBedrockConverse`` binds a tool by default; ``ChatOpenAI`` defaults to
+    ``json_schema``, so its ``tool_choice``-disabled form needs an explicit
+    ``function_calling``.
+    """
+    if getattr(llm, "supports_tool_choice_values", None) == ("auto",):
+        return method in (None, "function_calling")
+    disabled = getattr(llm, "disabled_params", None)
+    return (
+        method == "function_calling"
+        and isinstance(disabled, dict)
+        and "tool_choice" in disabled
+        and disabled["tool_choice"] is None
+    )
+
+
+_TOOL_CALL_INSTRUCTION = (
+    "Report your result by calling the {tool} tool exactly once. Do not answer in prose."
+)
+
+
+def _require_tool_call(
+    structured: Runnable, schema: type, *, include_raw: bool = False
+) -> Runnable:
+    """Ask for the tool call in the prompt and fail closed when it does not happen."""
+    tool = (
+        convert_to_openai_tool(schema)["function"]["name"]
+        if include_raw
+        else schema.__name__
+        if isinstance(schema, type)
+        else "response"
+    )
+
+    def _ask(prompt: str) -> str:
+        return f"{prompt}\n\n{_TOOL_CALL_INSTRUCTION.format(tool=tool)}"
+
+    return RunnableLambda(_ask) | _validate_tool_call_result(
+        structured, schema, include_raw=include_raw
+    )
+
+
+def _validate_tool_call_result(
+    structured: Runnable, schema: type, *, include_raw: bool = False
+) -> Runnable:
+    """Validate forced/auto tool results without changing the bound model prompt."""
+    tool = (
+        convert_to_openai_tool(schema)["function"]["name"]
+        if include_raw
+        else schema.__name__
+        if isinstance(schema, type)
+        else "response"
+    )
+
+    def _check(result: object) -> object:
+        if include_raw:
+            if not isinstance(result, dict):
+                raise StructuredOutputParseError(f"model returned invalid {tool} tool output")
+            raw = result.get("raw")
+            calls = getattr(raw, "tool_calls", None)
+            if (
+                not isinstance(calls, list)
+                or len(calls) != 1
+                or calls[0].get("name") != tool
+                or getattr(raw, "invalid_tool_calls", None)
+            ):
+                raise StructuredOutputParseError(
+                    f"model must return exactly one valid {tool} tool call"
+                )
+            error = result.get("parsing_error")
+            if error is not None:
+                raise StructuredOutputParseError(
+                    f"model returned invalid {tool} tool arguments"
+                ) from error
+            result = result.get("parsed")
+        if result is None:
+            raise StructuredOutputParseError(
+                f"model answered in prose instead of calling the {tool} tool"
+            )
+        return result
+
+    def _invoke(prompt: Any, config: RunnableConfig) -> object:
+        try:
+            return _check(structured.invoke(prompt, config=config))
+        except OutputParserException as exc:
+            raise StructuredOutputParseError(
+                f"model returned invalid {tool} tool arguments"
+            ) from exc
+
+    async def _ainvoke(prompt: Any, config: RunnableConfig) -> object:
+        try:
+            return _check(await structured.ainvoke(prompt, config=config))
+        except OutputParserException as exc:
+            raise StructuredOutputParseError(
+                f"model returned invalid {tool} tool arguments"
+            ) from exc
+
+    return RunnableLambda(_invoke, _ainvoke)
+
+
+def get_chat_model(
+    model: str | None = None, *, timeout: float | None = None
+) -> BaseChatModel | AgentCLIChatModel:
     """Return a chat model for the active provider.
 
-    For CLI providers (``claude_cli``, ``codex_cli``, ``gemini_cli``) this
-    returns an :class:`AgentCLIChatModel` adapter backed by the provider's
-    ``complete()`` subprocess transport — so the LLM analyzers (which use
-    ``.invoke()`` and ``.with_structured_output()``) work with no API key.
+    For CLI providers (``claude_cli``, ``codex_cli``, ``gemini_cli``,
+    ``opencode_cli``) this returns an :class:`AgentCLIChatModel` adapter
+    backed by the provider's ``complete()`` subprocess transport — so the
+    LLM analyzers (which use ``.invoke()`` and ``.with_structured_output()``)
+    work with no API key.
 
     For HTTP providers it delegates to
     :func:`skillspector.providers.create_chat_model`, which uses the
@@ -333,6 +576,7 @@ def get_chat_model(model: str | None = None) -> BaseChatModel | AgentCLIChatMode
             provider,
             resolved_model,
             get_max_output_tokens(resolved_model),
+            timeout,
         )
         register_chat_model_provider(chat_model, provider)
         return chat_model
@@ -341,7 +585,7 @@ def get_chat_model(model: str | None = None) -> BaseChatModel | AgentCLIChatMode
     chat_model, effective_provider = create_chat_model_with_provider(
         model=model,
         max_tokens=get_max_output_tokens(model),
-        timeout=120,
+        timeout=timeout if timeout is not None else 120,
     )
     register_chat_model_provider(chat_model, effective_provider)
     return chat_model
@@ -393,6 +637,8 @@ def new_inference_usage_collector(
         request_kind=request_kind,
         provider=effective_provider,
         requested_model=model,
+        requested_controls=chat_model_requested_controls(chat_model),
+        forwarded_controls=chat_model_controls(chat_model),
     )
 
 
@@ -403,6 +649,7 @@ def chat_completion(
     usage_collector: InferenceUsageCollector | None = None,
     node: str = "chat_completion",
     request_kind: str = "chat_completion",
+    timeout: float | None = None,
 ) -> str:
     """Request a single chat completion and return the assistant content.
 
@@ -413,7 +660,7 @@ def chat_completion(
     which normalise content blocks to a single string) and falls back to
     ``.content`` for the CLI adapter's ``_AgentCLIMessage``.
     """
-    chat_model = get_chat_model(model=model)
+    chat_model = get_chat_model(model=model, timeout=timeout)
     active_provider = get_active_provider()
     resolved_model = str(
         model
@@ -428,8 +675,13 @@ def chat_completion(
         chat_model=chat_model,
     )
     effective_provider = chat_model_provider_name(chat_model)
-    if usage_collector is not None and effective_provider is not None:
-        collector.set_provider(effective_provider)
+    if usage_collector is not None:
+        if effective_provider is not None:
+            collector.set_provider(effective_provider)
+        collector.set_controls(
+            chat_model_requested_controls(chat_model),
+            chat_model_controls(chat_model),
+        )
     response = _invoke_with_usage(chat_model, prompt, collector)
     if hasattr(response, "text"):
         return response.text  # type: ignore[union-attr]

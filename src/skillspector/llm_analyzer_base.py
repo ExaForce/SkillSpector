@@ -29,25 +29,42 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections import defaultdict
+import threading
+import time
+from collections import defaultdict, deque
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from random import uniform
 from typing import Any, Literal, cast
 
+from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import BaseMessage
+from langchain_openai.chat_models.base import BaseChatOpenAI
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from skillspector.inference_usage import (
+    InferenceUsageRecord,
+    chat_model_controls,
+    chat_model_requested_controls,
+)
 from skillspector.inspection_ledger import (
     AnalyzerStatusEvent,
     InspectionLedgerEvent,
     LedgerOutcome,
     LedgerReason,
-    analyzer_status_event,
+    analyzer_status_for_events,
     ledger_event,
+    outcome_for_llm_batch_failure,
 )
 from skillspector.llm_utils import (
+    AgentCLIChatModel,
+    StructuredOutputParseError,
     _AgentCLIMessage,
     _ainvoke_with_usage,
     _invoke_with_usage,
+    bind_structured_output,
+    chat_model_provider_name,
     get_chat_model,
     new_inference_usage_collector,
 )
@@ -58,11 +75,463 @@ from skillspector.models import Finding
 logger = get_logger(__name__)
 
 DEFAULT_MAX_LLM_CONCURRENCY = 10
-STRUCTURED_RESPONSE_MAX_ATTEMPTS = 2
+API_CONNECTION_MAX_RETRIES = 3
+API_CONNECTION_RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
+RATE_LIMIT_RETRY_DELAYS_SECONDS = (5.0, 15.0, 30.0)
+PROVIDER_RETRY_AFTER_MAX_SECONDS = 60.0
+STRUCTURED_RESPONSE_MAX_RETRIES = 3
+STRUCTURED_RESPONSE_MAX_ATTEMPTS = STRUCTURED_RESPONSE_MAX_RETRIES + 1
+STRUCTURED_RESPONSE_RETRY_DELAYS_SECONDS = API_CONNECTION_RETRY_DELAYS_SECONDS
+LLM_BATCH_MAX_ATTEMPTS = STRUCTURED_RESPONSE_MAX_ATTEMPTS + API_CONNECTION_MAX_RETRIES
+OUTPUT_LANGUAGE_MAX_LENGTH = 64
+
+
+def resolve_output_language() -> str | None:
+    """Return the configured language for human-readable LLM finding text."""
+    raw_language = os.environ.get("SKILLSPECTOR_OUTPUT_LANGUAGE", "")
+    language = raw_language.strip()
+    if not language:
+        return None
+    if (
+        "\r" in raw_language
+        or "\n" in raw_language
+        or len(language) > OUTPUT_LANGUAGE_MAX_LENGTH
+        or not all(character.isalnum() or character in " -_" for character in language)
+    ):
+        return None
+    return language
+
+
+def append_output_language_instruction(prompt: str) -> str:
+    """Append the optional output-language contract to an analyzer prompt."""
+    language = resolve_output_language()
+    if language is None:
+        return prompt
+    return (
+        f"{prompt}\n\n## Output language\n\n"
+        "Write human-readable finding text (including message, finding, explanation, "
+        f"remediation, and intent fields when present) in {language}. Keep rule IDs, "
+        "severity values, categories, file paths, code, and other machine-readable values "
+        "unchanged."
+    )
 
 
 class _StructuredResponseValidationError(Exception):
     """Signal that provider output failed structured-response validation."""
+
+
+class LLMRuntimeLimitError(RuntimeError):
+    """Signal that no shared scan time remains for an LLM operation."""
+
+
+_RETRYABLE_PROVIDER_ERROR_NAMES = frozenset(
+    {
+        "APIConnectionError",
+        "APITimeoutError",
+        "ConnectionClosedError",
+        "ConnectionError",
+        "ConnectError",
+        "ConnectTimeout",
+        "ConnectTimeoutError",
+        "EndpointConnectionError",
+        "HTTPClientError",
+        "InternalServerError",
+        "ModelNotReadyException",
+        "PoolTimeout",
+        "ProxyConnectionError",
+        "RateLimitError",
+        "ReadTimeout",
+        "ReadTimeoutError",
+        "RemoteProtocolError",
+        "ResponseStreamingError",
+        "ServiceUnavailableError",
+        "SSLError",
+        "ThrottlingException",
+        "WriteTimeout",
+    }
+)
+_RETRYABLE_PROVIDER_STATUS_CODES = frozenset({408, 409, 425, 429})
+_NATIVE_RETRYABLE_PROVIDER_ERROR_NAMES = frozenset({"APIConnectionError", "APITimeoutError"})
+_NATIVE_RETRYABLE_PROVIDER_STATUS_CODES = frozenset({408, 409, 429})
+_RETRYABLE_BEDROCK_ERROR_CODES = frozenset(
+    {
+        "ec2throttledexception",
+        "internalserverexception",
+        "modelnotreadyexception",
+        "priorrequestnotcomplete",
+        "requestlimitexceeded",
+        "requesttimeout",
+        "requesttimeoutexception",
+        "servicetemporarilyunavailable",
+        "serviceunavailableexception",
+        "slowdown",
+        "throttling",
+        "throttlingexception",
+        "toomanyrequestsexception",
+    }
+)
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return a short, cycle-safe exception chain for provider wrappers."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(chain) < 8:
+        chain.append(current)
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _provider_status_code(exc: BaseException) -> int | None:
+    """Read an HTTP status from OpenAI, Anthropic, httpx, or botocore shapes."""
+    response = getattr(exc, "response", None)
+    candidates: list[object] = [getattr(exc, "status_code", None)]
+    if isinstance(response, Mapping):
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, Mapping):
+            candidates.append(metadata.get("HTTPStatusCode"))
+    elif response is not None:
+        candidates.append(getattr(response, "status_code", None))
+    for value in candidates:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _bedrock_error_code(exc: BaseException) -> str | None:
+    """Read the stable AWS error code from a botocore ClientError-like object."""
+    response = getattr(exc, "response", None)
+    if not isinstance(response, Mapping):
+        return None
+    error = response.get("Error")
+    if not isinstance(error, Mapping):
+        return None
+    code = error.get("Code")
+    return str(code).strip().lower() if code else None
+
+
+def _provider_headers(exc: BaseException) -> list[Mapping[object, object]]:
+    """Return response-header mappings without assuming one provider SDK."""
+    response = getattr(exc, "response", None)
+    sources: list[object] = [getattr(exc, "headers", None)]
+    if isinstance(response, Mapping):
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, Mapping):
+            sources.append(metadata.get("HTTPHeaders"))
+        sources.append(response.get("headers"))
+    elif response is not None:
+        sources.append(getattr(response, "headers", None))
+    return [source for source in sources if isinstance(source, Mapping)]
+
+
+def _provider_retry_override(exc: BaseException) -> bool | None:
+    """Read the common explicit provider retry override, when present."""
+    for source in _provider_headers(exc):
+        headers = {str(key).lower(): str(value).strip().lower() for key, value in source.items()}
+        value = headers.get("x-should-retry")
+        if value == "false":
+            return False
+        if value == "true":
+            return True
+    return None
+
+
+def _transient_provider_cause(exc: BaseException) -> BaseException | None:
+    """Return the causal exception that identifies a transient provider failure."""
+    for candidate in _exception_chain(exc):
+        if isinstance(candidate, (ConnectionError, TimeoutError)):
+            return candidate
+        if type(candidate).__name__ in _RETRYABLE_PROVIDER_ERROR_NAMES:
+            return candidate
+        status_code = _provider_status_code(candidate)
+        if status_code in _RETRYABLE_PROVIDER_STATUS_CODES or (
+            status_code is not None and 500 <= status_code <= 599
+        ):
+            return candidate
+        if _bedrock_error_code(candidate) in _RETRYABLE_BEDROCK_ERROR_CODES:
+            return candidate
+    return None
+
+
+def _is_retryable_provider_error(exc: BaseException) -> bool:
+    """Return whether coordinator policy permits retrying this provider failure."""
+    for candidate in _exception_chain(exc):
+        override = _provider_retry_override(candidate)
+        if override is not None:
+            return override
+    return _transient_provider_cause(exc) is not None
+
+
+def _native_retries_cover_provider_error(exc: BaseException) -> bool:
+    """Return whether the configured OpenAI/Anthropic SDK retries this failure.
+
+    Their locked SDK versions cover connection failures, 408/409/429, and 5xx,
+    but not 425. Keeping this narrower than the coordinator policy prevents a
+    retryable status that the SDK does not own from being dropped after one call.
+    """
+    for candidate in _exception_chain(exc):
+        override = _provider_retry_override(candidate)
+        if override is not None:
+            return override
+        if isinstance(candidate, (ConnectionError, TimeoutError)):
+            return True
+        if type(candidate).__name__ in _NATIVE_RETRYABLE_PROVIDER_ERROR_NAMES:
+            return True
+        status_code = _provider_status_code(candidate)
+        if status_code in _NATIVE_RETRYABLE_PROVIDER_STATUS_CODES or (
+            status_code is not None and 500 <= status_code <= 599
+        ):
+            return True
+    return False
+
+
+@dataclass
+class _ProviderRetryOutcome:
+    """Per-batch evidence of why the coordinator stopped retrying."""
+
+    reason: LedgerReason = LedgerReason.LLM_BATCH_FAILED
+
+
+def _provider_failure_class(exc: BaseException) -> str:
+    """Preserve the initiating transient exception class through wrappers."""
+    cause = _transient_provider_cause(exc)
+    return type(cause or exc).__name__
+
+
+def _is_rate_limit_provider_error(exc: BaseException) -> bool:
+    """Return whether a retryable provider failure represents quota throttling."""
+    rate_limit_codes = {
+        "ec2throttledexception",
+        "requestlimitexceeded",
+        "slowdown",
+        "throttling",
+        "throttlingexception",
+        "toomanyrequestsexception",
+    }
+    for candidate in _exception_chain(exc):
+        override = _provider_retry_override(candidate)
+        if override is False:
+            return False
+        if type(candidate).__name__ in {"RateLimitError", "ThrottlingException"}:
+            return True
+        if _provider_status_code(candidate) == 429:
+            return True
+        if _bedrock_error_code(candidate) in rate_limit_codes:
+            return True
+    return False
+
+
+def _provider_retry_after_seconds(exc: BaseException) -> float | None:
+    """Return a bounded provider-requested retry delay from common response shapes."""
+    for candidate in _exception_chain(exc):
+        for source in _provider_headers(candidate):
+            headers = {str(key).lower(): value for key, value in source.items()}
+            raw_milliseconds = headers.get("retry-after-ms")
+            if raw_milliseconds is not None:
+                try:
+                    delay = float(str(raw_milliseconds)) / 1000.0
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    if delay >= 0:
+                        return min(delay, PROVIDER_RETRY_AFTER_MAX_SECONDS)
+
+            for header in ("retry-after", "x-amz-retry-after"):
+                raw_delay = headers.get(header)
+                if raw_delay is None:
+                    continue
+                try:
+                    delay = float(str(raw_delay))
+                except (TypeError, ValueError):
+                    try:
+                        retry_at = parsedate_to_datetime(str(raw_delay))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if retry_at.tzinfo is None:
+                        continue
+                    delay = max(0.0, retry_at.timestamp() - time.time())
+                if delay >= 0:
+                    return min(delay, PROVIDER_RETRY_AFTER_MAX_SECONDS)
+    return None
+
+
+def _provider_retry_delay(exc: BaseException, retries_used: int) -> float:
+    """Jitter each retry above the bounded provider-requested minimum delay."""
+    schedule = (
+        RATE_LIMIT_RETRY_DELAYS_SECONDS
+        if _is_rate_limit_provider_error(exc)
+        else API_CONNECTION_RETRY_DELAYS_SECONDS
+    )
+    scheduled = schedule[retries_used]
+    minimum = _provider_retry_after_seconds(exc) or 0.0
+    # Full jitter spreads concurrent retries, including when the provider sends
+    # the same Retry-After hint to every batch. Keep the existing total delay cap;
+    # the invocation loops also check this sampled delay against the scan deadline.
+    return uniform(minimum, min(minimum + scheduled, PROVIDER_RETRY_AFTER_MAX_SECONDS))
+
+
+def _uses_native_connection_retries(
+    chat_model: object,
+    *,
+    max_retries: int = API_CONNECTION_MAX_RETRIES,
+) -> bool:
+    """Set the native retry budget and report whether native retries remain enabled."""
+    if isinstance(chat_model, BaseChatOpenAI):
+        for client in (chat_model.root_client, chat_model.root_async_client):
+            if client is not None:
+                client.max_retries = max_retries
+        return max_retries > 0
+    if isinstance(chat_model, ChatAnthropic):
+        chat_model.max_retries = max_retries
+        return max_retries > 0
+    return False
+
+
+def _retarget_request_timeout(chat_model: object, timeout: float | None) -> bool:
+    """Point an existing chat model at *timeout* and report whether it took effect.
+
+    Returns ``False`` for transports that keep no mutable deadline, so the caller can
+    fall back to constructing a replacement model for that call.
+    """
+    if isinstance(chat_model, BaseChatOpenAI):
+        clients = (chat_model.root_client, chat_model.root_async_client)
+        if any(client is None for client in clients):
+            return False
+        for client in clients:
+            client.timeout = timeout
+        chat_model.request_timeout = timeout
+        return True
+    if isinstance(chat_model, ChatAnthropic):
+        # ``timeout <= 0`` is how ChatAnthropic spells "leave the SDK default alone"; an
+        # expired deadline never reaches here because ``_require_time_remaining`` raises first.
+        for client in (chat_model._client, chat_model._async_client):
+            client.timeout = timeout
+        chat_model.default_request_timeout = timeout
+        return True
+    if isinstance(chat_model, AgentCLIChatModel):
+        chat_model.set_timeout(timeout)
+        return True
+    return False
+
+
+# ONE BUDGET FOR THE PROCESS, AND IT CANNOT BE AN asyncio.Semaphore.
+#
+# The analyzers are separate graph nodes and each node is a *synchronous* function: it reaches
+# ``run_async()``, which calls ``asyncio.run()`` — and, when a loop is already running, does so on
+# a fresh thread. Every analyzer therefore gets its own event loop. An ``asyncio.Semaphore`` is
+# bound to the loop that created it, so one semaphore per loop is one semaphore per analyzer, and
+# the process still puts N x limit requests on the wire. That is the burst
+# ``SKILLSPECTOR_MAX_LLM_CONCURRENCY`` exists to prevent: users set it to 1 on a free tier
+# precisely because a burst guarantees 429s, and 429'd batches are dropped from the result.
+#
+# So the permits live outside asyncio, under a plain lock, and each waiter parks on a future
+# belonging to *its own* loop. Releasing hands the permit to the next waiter through that loop's
+# ``call_soon_threadsafe``, which is the one asyncio primitive that is safe to call from another
+# thread. Nothing blocks a worker thread while it waits, which rules out the obvious alternative
+# of wrapping a ``threading.Semaphore`` in ``run_in_executor``: that pins one thread per queued
+# request, and the queue is exactly as long as the fan-out this is meant to bound.
+class _Handover:
+    """One queued waiter, plus the fact of whether the permit was already given to it.
+
+    ``granted`` is the whole point. A permit changes hands in two steps — taken out of the queue
+    here, delivered by ``_settle`` on the waiter's own loop — and the waiter can be cancelled
+    between them. Asking the future what happened cannot answer that question: a cancelled future
+    looks exactly like one that was never chosen. So the transfer is recorded explicitly, under
+    the same lock that performs it.
+    """
+
+    __slots__ = ("future", "granted", "loop")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, future: asyncio.Future) -> None:
+        self.loop = loop
+        self.future = future
+        self.granted = False
+
+
+class _GlobalLLMLimiter:
+    """A permit counter shared by every event loop and thread in the process."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(1, limit)
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        # Arrival order. FIFO, so a late analyzer is not starved by an early one that keeps
+        # re-acquiring.
+        self._waiters: deque[_Handover] = deque()
+
+    async def acquire(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._in_flight < self._limit:
+                self._in_flight += 1
+                return
+            handover = _Handover(loop, loop.create_future())
+            self._waiters.append(handover)
+        try:
+            await handover.future
+        except BaseException:
+            # Cancelled or timed out while queued. Leaving the waiter in the deque would let a
+            # later release() hand a permit to a coroutine that is already gone, and the permit
+            # would never come back.
+            with self._lock:
+                try:
+                    self._waiters.remove(handover)
+                except ValueError:
+                    pass  # already taken out of the queue: the handover was in flight
+                granted = handover.granted
+            if granted:
+                # The permit was handed to us and nobody will use it — whether the callback has
+                # run yet or is still queued on this loop. Pass it on rather than leak it.
+                self.release()
+            raise
+
+    def release(self) -> None:
+        with self._lock:
+            while self._waiters:
+                handover = self._waiters.popleft()
+                if handover.future.cancelled():
+                    continue
+                try:
+                    # The permit is transferred, not returned: _in_flight stays as it is.
+                    handover.granted = True
+                    handover.loop.call_soon_threadsafe(_settle, handover.future)
+                except RuntimeError:
+                    # That loop is closed — its waiter can never run. Try the next one.
+                    handover.granted = False
+                    continue
+                return
+            self._in_flight = max(0, self._in_flight - 1)
+
+    async def __aenter__(self) -> _GlobalLLMLimiter:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.release()
+
+
+def _settle(waiter: asyncio.Future) -> None:
+    """Resolve a queued waiter, unless it went away between the handover and the callback."""
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+# Keyed by the resolved limit, not shared blindly: a caller that resolves a different value gets
+# its own budget instead of silently resizing one that other coroutines are holding permits from.
+_limiters: dict[int, _GlobalLLMLimiter] = {}
+_limiters_lock = threading.Lock()
+
+
+def _shared_limiter(limit: int) -> _GlobalLLMLimiter:
+    """Return the process-wide limiter for *limit*."""
+    with _limiters_lock:
+        limiter = _limiters.get(limit)
+        if limiter is None:
+            limiter = _GlobalLLMLimiter(limit)
+            _limiters[limit] = limiter
+        return limiter
 
 
 def resolve_max_concurrency() -> int:
@@ -70,7 +539,7 @@ def resolve_max_concurrency() -> int:
 
     Defaults to :data:`DEFAULT_MAX_LLM_CONCURRENCY`. Users on rate-limited
     providers (free tiers with a low RPM) can set it to ``1`` to serialize
-    requests instead of bursting up to 10 in parallel — a burst that otherwise
+    requests across every analyzer instead of bursting up to 10 in parallel — a burst that otherwise
     guarantees 429s, and 429'd batches are dropped from the result (see the
     analyzer fan-out below). Invalid values fall back to the default; values
     below 1 are clamped to 1.
@@ -139,7 +608,10 @@ class LLMFinding(BaseModel):
     @classmethod
     def _normalize_confidence(cls, v: object) -> float:
         # Accept 0-100 scale values from some models, then clamp into [0, 1].
-        value = float(cast(Any, v))
+        try:
+            value = float(cast(Any, v))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("confidence must be numeric") from exc
         if value > 2.0:
             value = value / 100.0
         return min(1.0, max(0.0, value))
@@ -203,6 +675,7 @@ class BatchFailure:
 
     batch: Batch
     error_class: str
+    reason: LedgerReason = LedgerReason.LLM_BATCH_FAILED
 
 
 @dataclass
@@ -292,34 +765,21 @@ def ledger_events_for_batches(
                 events.append(
                     ledger_event(
                         analyzer_id=analyzer_id,
-                        outcome=LedgerOutcome.FAILED,
+                        outcome=(
+                            LedgerOutcome.PARTIAL
+                            if failure.reason is LedgerReason.RUNTIME_LIMIT
+                            else outcome_for_llm_batch_failure(failure.reason)
+                        ),
                         phase="semantic",
                         path=path,
                         start_line=start_line,
                         end_line=end_line,
-                        reason=LedgerReason.LLM_BATCH_FAILED,
+                        reason=failure.reason,
                         error_class=failure.error_class,
                     )
                 )
 
-    status = analyzer_status_event(
-        analyzer_id=analyzer_id,
-        status=(
-            "failed"
-            if any(event["outcome"] is LedgerOutcome.FAILED for event in events)
-            else "completed"
-        ),
-        planned_work=[
-            {
-                "work_id": event["work_id"],
-                "path": event["path"],
-                "start_line": event["start_line"],
-                "end_line": event["end_line"],
-            }
-            for event in events
-        ],
-    )
-    return events, status
+    return events, analyzer_status_for_events(analyzer_id, events)
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +848,8 @@ def number_lines(content: str, start_line: int = 1) -> str:
     lines = content.splitlines()
     if not lines:
         return ""
+    if os.environ.get("SKILLSPECTOR_COMPACT_PROMPTS", "").strip().lower() in {"1", "true", "yes"}:
+        return "\n".join(f"L{start_line + i}: {line}" for i, line in enumerate(lines))
     end = start_line + len(lines) - 1
     width = len(str(end))
     return "\n".join(f"L{start_line + i:0>{width}}: {line}" for i, line in enumerate(lines))
@@ -452,13 +914,32 @@ class LLMAnalyzerBase:
 
     response_schema: type | None = LLMAnalysisResult
 
-    def __init__(self, base_prompt: str, model: str, *, node: str = "llm_analyzer"):
+    def __init__(
+        self,
+        base_prompt: str,
+        model: str,
+        *,
+        node: str = "llm_analyzer",
+        timeout: float | None | Callable[[], float | None] = None,
+    ):
         self.base_prompt = base_prompt
         self.model = model
+        self._timeout = timeout
+        self._dynamic_timeout = callable(timeout)
         self._input_budget = get_max_input_tokens(model)
-        self._llm = get_chat_model(model=model)
+        self._llm = get_chat_model(model=model, timeout=self._require_time_remaining())
+        # Native SDK retries cannot re-read a workflow-wide deadline between
+        # attempts.  A dynamic deadline therefore uses our explicit retry loop,
+        # which checks and caps every retry/backoff against remaining time.
+        native_retries = 0 if self._dynamic_timeout else API_CONNECTION_MAX_RETRIES
+        self._uses_native_connection_retries = _uses_native_connection_retries(
+            self._llm,
+            max_retries=native_retries,
+        )
         self._structured_llm = (
-            self._llm.with_structured_output(self.response_schema) if self.response_schema else None
+            self._bind_structured_output(self._llm, self.response_schema)
+            if self.response_schema
+            else None
         )
         self._usage_collector = new_inference_usage_collector(
             node=node,
@@ -467,8 +948,70 @@ class LLMAnalyzerBase:
             chat_model=self._llm,
         )
 
+    def _structured_output_preference(self, llm: object) -> str | None:
+        """Return an analyzer-specific binding preference, if any."""
+        return None
+
+    def _bind_structured_output(self, llm: object, schema: type) -> object:
+        return bind_structured_output(
+            llm,
+            schema,
+            self.model,
+            preferred_method=self._structured_output_preference(llm),
+        )
+
+    def _remaining_timeout(self) -> float | None:
+        if callable(self._timeout):
+            remaining = self._timeout()
+        else:
+            remaining = self._timeout
+        if remaining is None:
+            return None
+        return max(0.0, float(remaining))
+
+    def _require_time_remaining(self) -> float | None:
+        """Return the current provider timeout or fail before starting work."""
+        remaining = self._remaining_timeout()
+        if remaining is not None and remaining <= 0:
+            raise LLMRuntimeLimitError("shared scan runtime limit reached")
+        return remaining
+
+    def _sleep_before_retry(self, delay: float) -> None:
+        """Sleep no longer than the current shared deadline permits."""
+        remaining = self._require_time_remaining()
+        time.sleep(delay if remaining is None else min(delay, remaining))
+
+    async def _asleep_before_retry(self, delay: float) -> None:
+        """Asynchronously sleep no longer than the shared deadline permits."""
+        remaining = self._require_time_remaining()
+        await asyncio.sleep(delay if remaining is None else min(delay, remaining))
+
+    def _model_for_call(self) -> tuple[object, object | None]:
+        remaining = self._require_time_remaining()
+        if not self._dynamic_timeout:
+            return self._llm, self._structured_llm
+        if _retarget_request_timeout(self._llm, remaining):
+            # Native retries were already disabled for the dynamic-deadline case in
+            # ``__init__``, and the structured runnable wraps this same model instance.
+            return self._llm, self._structured_llm
+        llm = get_chat_model(model=self.model, timeout=remaining)
+        _uses_native_connection_retries(llm, max_retries=0)
+        effective_provider = chat_model_provider_name(llm)
+        if effective_provider is not None:
+            self._usage_collector.set_provider(effective_provider)
+        self._usage_collector.set_controls(
+            chat_model_requested_controls(llm),
+            chat_model_controls(llm),
+        )
+        structured = (
+            self._bind_structured_output(llm, self.response_schema)
+            if self.response_schema
+            else None
+        )
+        return llm, structured
+
     @property
-    def inference_usage(self) -> list[dict[str, object]]:
+    def inference_usage(self) -> list[InferenceUsageRecord]:
         """Provider-reported usage captured for this analyzer instance."""
         return list(self._usage_collector.snapshot())
 
@@ -543,10 +1086,12 @@ class LLMAnalyzerBase:
         Override in subclasses that need a custom prompt layout.
         """
         numbered = number_lines(batch.content, batch.start_line)
-        return BASE_ANALYSIS_PROMPT.format(
-            analyzer_prompt=self.base_prompt,
-            file_label=batch.file_label,
-            numbered_content=numbered,
+        return append_output_language_instruction(
+            BASE_ANALYSIS_PROMPT.format(
+                analyzer_prompt=self.base_prompt,
+                file_label=batch.file_label,
+                numbered_content=numbered,
+            )
         )
 
     def parse_response(self, response: object, batch: Batch) -> list[Finding]:
@@ -572,17 +1117,86 @@ class LLMAnalyzerBase:
             estimate_tokens(prompt),
             len(batch.findings),
         )
-        if self._structured_llm:
+        llm, structured_llm = self._model_for_call()
+        if structured_llm:
             try:
-                response = _invoke_with_usage(self._structured_llm, prompt, self._usage_collector)
-            except ValidationError as exc:
+                response = _invoke_with_usage(structured_llm, prompt, self._usage_collector)
+            except (StructuredOutputParseError, ValidationError) as exc:
                 raise _StructuredResponseValidationError from exc
         else:
-            response = _raw_response_text(
-                _invoke_with_usage(self._llm, prompt, self._usage_collector)
-            )
+            response = _raw_response_text(_invoke_with_usage(llm, prompt, self._usage_collector))
         logger.debug("LLM response for %s", batch.file_label)
         return batch, self.parse_response(response, batch)
+
+    def _invoke_batch_with_retries(
+        self,
+        batch: Batch,
+        prompt: str,
+        *,
+        retry_outcome: _ProviderRetryOutcome | None = None,
+    ) -> tuple[Batch, list]:
+        """Run one batch with bounded retries for malformed output and transient failures."""
+        retry_outcome = retry_outcome or _ProviderRetryOutcome()
+        structured_retries = 0
+        connection_retries = 0
+        for attempt in range(1, LLM_BATCH_MAX_ATTEMPTS + 1):
+            try:
+                return self._invoke_batch(batch, prompt)
+            except _StructuredResponseValidationError:
+                if (
+                    structured_retries >= STRUCTURED_RESPONSE_MAX_ATTEMPTS - 1
+                    or attempt == LLM_BATCH_MAX_ATTEMPTS
+                ):
+                    self._require_time_remaining()
+                    raise
+                delay = STRUCTURED_RESPONSE_RETRY_DELAYS_SECONDS[structured_retries]
+                structured_retries += 1
+                logger.warning(
+                    "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
+                    batch.file_label,
+                    delay,
+                    structured_retries,
+                    STRUCTURED_RESPONSE_MAX_RETRIES,
+                )
+                self._sleep_before_retry(delay)
+            except LLMRuntimeLimitError:
+                raise
+            except Exception as exc:
+                retryable = _is_retryable_provider_error(exc)
+                if not retryable:
+                    self._require_time_remaining()
+                    raise
+                if self._uses_native_connection_retries and _native_retries_cover_provider_error(
+                    exc
+                ):
+                    # Ownership does not establish how many native requests ran.
+                    # Keep an unobserved SDK retry outcome generic.
+                    raise
+                if connection_retries >= len(API_CONNECTION_RETRY_DELAYS_SECONDS):
+                    retry_outcome.reason = LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED
+                    raise
+                if attempt == LLM_BATCH_MAX_ATTEMPTS:
+                    # Structured-output attempts may have used the shared cap
+                    # before the provider retry budget was exhausted.
+                    raise
+                delay = _provider_retry_delay(exc, connection_retries)
+                remaining = self._remaining_timeout()
+                if remaining is not None and remaining <= delay:
+                    # Preserve the provider exception while recording the actual
+                    # stop condition, even if no provider retry could begin.
+                    retry_outcome.reason = LedgerReason.RUNTIME_LIMIT
+                    raise
+                connection_retries += 1
+                logger.warning(
+                    "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
+                    batch.file_label,
+                    delay,
+                    connection_retries,
+                    API_CONNECTION_MAX_RETRIES,
+                )
+                self._sleep_before_retry(delay)
+
+        raise AssertionError("bounded retry loop must return or raise")
 
     async def _ainvoke_batch(self, batch: Batch, prompt: str) -> tuple[Batch, list]:
         """Invoke and parse one batch asynchronously."""
@@ -592,19 +1206,88 @@ class LLMAnalyzerBase:
             estimate_tokens(prompt),
             len(batch.findings),
         )
-        if self._structured_llm:
+        llm, structured_llm = self._model_for_call()
+        if structured_llm:
             try:
-                response = await _ainvoke_with_usage(
-                    self._structured_llm, prompt, self._usage_collector
-                )
-            except ValidationError as exc:
+                response = await _ainvoke_with_usage(structured_llm, prompt, self._usage_collector)
+            except (StructuredOutputParseError, ValidationError) as exc:
                 raise _StructuredResponseValidationError from exc
         else:
             response = _raw_response_text(
-                await _ainvoke_with_usage(self._llm, prompt, self._usage_collector)
+                await _ainvoke_with_usage(llm, prompt, self._usage_collector)
             )
         logger.debug("LLM response for %s", batch.file_label)
         return batch, self.parse_response(response, batch)
+
+    async def _ainvoke_batch_with_retries(
+        self,
+        batch: Batch,
+        prompt: str,
+        *,
+        retry_outcome: _ProviderRetryOutcome | None = None,
+    ) -> tuple[Batch, list]:
+        """Asynchronously run one batch with bounded malformed-output and provider retries."""
+        retry_outcome = retry_outcome or _ProviderRetryOutcome()
+        structured_retries = 0
+        connection_retries = 0
+        for attempt in range(1, LLM_BATCH_MAX_ATTEMPTS + 1):
+            try:
+                return await self._ainvoke_batch(batch, prompt)
+            except _StructuredResponseValidationError:
+                if (
+                    structured_retries >= STRUCTURED_RESPONSE_MAX_ATTEMPTS - 1
+                    or attempt == LLM_BATCH_MAX_ATTEMPTS
+                ):
+                    self._require_time_remaining()
+                    raise
+                delay = STRUCTURED_RESPONSE_RETRY_DELAYS_SECONDS[structured_retries]
+                structured_retries += 1
+                logger.warning(
+                    "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
+                    batch.file_label,
+                    delay,
+                    structured_retries,
+                    STRUCTURED_RESPONSE_MAX_RETRIES,
+                )
+                await self._asleep_before_retry(delay)
+            except LLMRuntimeLimitError:
+                raise
+            except Exception as exc:
+                retryable = _is_retryable_provider_error(exc)
+                if not retryable:
+                    self._require_time_remaining()
+                    raise
+                if self._uses_native_connection_retries and _native_retries_cover_provider_error(
+                    exc
+                ):
+                    # Ownership does not establish how many native requests ran.
+                    # Keep an unobserved SDK retry outcome generic.
+                    raise
+                if connection_retries >= len(API_CONNECTION_RETRY_DELAYS_SECONDS):
+                    retry_outcome.reason = LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED
+                    raise
+                if attempt == LLM_BATCH_MAX_ATTEMPTS:
+                    # Structured-output attempts may have used the shared cap
+                    # before the provider retry budget was exhausted.
+                    raise
+                delay = _provider_retry_delay(exc, connection_retries)
+                remaining = self._remaining_timeout()
+                if remaining is not None and remaining <= delay:
+                    # Preserve the provider exception while recording the actual
+                    # stop condition, even if no provider retry could begin.
+                    retry_outcome.reason = LedgerReason.RUNTIME_LIMIT
+                    raise
+                connection_retries += 1
+                logger.warning(
+                    "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
+                    batch.file_label,
+                    delay,
+                    connection_retries,
+                    API_CONNECTION_MAX_RETRIES,
+                )
+                await self._asleep_before_retry(delay)
+
+        raise AssertionError("bounded retry loop must return or raise")
 
     def run_batches(
         self,
@@ -629,16 +1312,10 @@ class LLMAnalyzerBase:
         """Execute batches and retain each sanitized failure alongside successes."""
         outcome = BatchExecutionResult()
         for batch in batches:
+            retry_outcome = _ProviderRetryOutcome()
             try:
                 prompt = self.build_prompt(batch, **kwargs)
-                try:
-                    result = self._invoke_batch(batch, prompt)
-                except _StructuredResponseValidationError:
-                    logger.warning(
-                        "LLM structured response validation failed for %s; retrying once",
-                        batch.file_label,
-                    )
-                    result = self._invoke_batch(batch, prompt)
+                result = self._invoke_batch_with_retries(batch, prompt, retry_outcome=retry_outcome)
                 outcome.successful.append(result)
             except _StructuredResponseValidationError:
                 logger.warning(
@@ -647,13 +1324,31 @@ class LLMAnalyzerBase:
                     STRUCTURED_RESPONSE_MAX_ATTEMPTS,
                 )
                 outcome.failures.append(
-                    BatchFailure(batch=batch, error_class=ValidationError.__name__)
+                    BatchFailure(
+                        batch=batch,
+                        error_class=ValidationError.__name__,
+                        reason=LedgerReason.LLM_STRUCTURED_RESPONSE_INVALID,
+                    )
+                )
+            except LLMRuntimeLimitError as exc:
+                outcome.failures.append(
+                    BatchFailure(
+                        batch=batch,
+                        error_class=type(exc).__name__,
+                        reason=LedgerReason.RUNTIME_LIMIT,
+                    )
                 )
             except (ValueError, NotImplementedError):
                 raise
             except Exception as exc:
-                logger.warning("LLM batch failed for %s: %s", batch.file_label, exc)
-                outcome.failures.append(BatchFailure(batch=batch, error_class=type(exc).__name__))
+                logger.warning("LLM batch failed for %s (%s)", batch.file_label, type(exc).__name__)
+                outcome.failures.append(
+                    BatchFailure(
+                        batch=batch,
+                        error_class=_provider_failure_class(exc),
+                        reason=retry_outcome.reason,
+                    )
+                )
         return outcome
 
     async def arun_batches(
@@ -674,11 +1369,25 @@ class LLMAnalyzerBase:
         so users on rate-limited providers can serialize the fan-out; an
         explicit argument still wins.
 
-        Failures are isolated per batch: a transient error (timeout, 429,
-        oversized-chunk 400, ...) costs only its own batch, which is logged
-        and omitted from the result, so one bad call cannot cancel the rest
-        of the fan-out.  Malformed structured responses (Pydantic
-        ``ValidationError``) are retried once and then isolated to their batch.
+        Failures are isolated per batch: transient provider failures (including
+        connection and timeout errors, 408/409/425/429 and 5xx responses, and
+        Bedrock throttling/service errors) receive three bounded retries when
+        the chat model has no native retry support. Backoff is 500ms, 1s, and
+        2s for transport and service failures, or 5s, 15s, and 30s for rate
+        limits, unless a bounded provider ``Retry-After`` hint asks for longer.
+        OpenAI and Anthropic chat models use their native three-retry policy
+        instead when the timeout is static. Bedrock SDK retries are disabled so
+        the same coordinator budget handles its failures without a second
+        retry layer. A dynamic workflow deadline disables configurable native
+        retries so each coordinator retry can re-check and cap its delay
+        against remaining time.
+        Unrecovered errors cost only their own batch and are omitted from the result.
+        Malformed structured responses (Pydantic ``ValidationError`` or CLI
+        JSON parse failures) receive three bounded exponential-backoff retries
+        and are then isolated to their batch. A batch makes at most seven outer
+        chat-model invocations even when both
+        retry policies apply; native provider retries can make additional HTTP
+        requests within one invocation.
         Callers can detect partial results by comparing the returned batches
         against the submitted ones.  Other ``ValueError`` instances and
         ``NotImplementedError`` signal misconfiguration rather than infra trouble
@@ -700,25 +1409,32 @@ class LLMAnalyzerBase:
         **kwargs: object,
     ) -> BatchExecutionResult:
         """Execute batches concurrently and retain sanitized per-batch failures."""
+        # Resolved from the environment: one budget for the whole process, because that is what
+        # the variable promises — "requests in parallel", not "requests in parallel per analyzer".
+        # An explicit argument keeps its documented meaning and stays local to this call: a caller
+        # that passes a number is asking for a fan-out width, not for a share of the budget.
+        sem: _GlobalLLMLimiter | asyncio.Semaphore
         if max_concurrency is None:
-            max_concurrency = resolve_max_concurrency()
-        sem = asyncio.Semaphore(max_concurrency)
+            sem = _shared_limiter(resolve_max_concurrency())
+        else:
+            sem = asyncio.Semaphore(max_concurrency)
 
-        async def _process(batch: Batch) -> tuple[Batch, list]:
+        async def _process(
+            batch: Batch, retry_outcome: _ProviderRetryOutcome
+        ) -> tuple[Batch, list]:
             async with sem:
                 prompt = self.build_prompt(batch, **kwargs)
-                try:
-                    return await self._ainvoke_batch(batch, prompt)
-                except _StructuredResponseValidationError:
-                    logger.warning(
-                        "LLM structured response validation failed for %s; retrying once",
-                        batch.file_label,
-                    )
-                    return await self._ainvoke_batch(batch, prompt)
+                return await self._ainvoke_batch_with_retries(
+                    batch, prompt, retry_outcome=retry_outcome
+                )
 
-        results = await asyncio.gather(*[_process(b) for b in batches], return_exceptions=True)
+        retry_outcomes = [_ProviderRetryOutcome() for _ in batches]
+        results = await asyncio.gather(
+            *[_process(b, retry) for b, retry in zip(batches, retry_outcomes, strict=True)],
+            return_exceptions=True,
+        )
         outcome = BatchExecutionResult()
-        for batch, result in zip(batches, results, strict=True):
+        for batch, result, retry_outcome in zip(batches, results, retry_outcomes, strict=True):
             if isinstance(result, _StructuredResponseValidationError):
                 logger.warning(
                     "LLM structured response validation failed for %s after %d attempts",
@@ -726,15 +1442,34 @@ class LLMAnalyzerBase:
                     STRUCTURED_RESPONSE_MAX_ATTEMPTS,
                 )
                 outcome.failures.append(
-                    BatchFailure(batch=batch, error_class=ValidationError.__name__)
+                    BatchFailure(
+                        batch=batch,
+                        error_class=ValidationError.__name__,
+                        reason=LedgerReason.LLM_STRUCTURED_RESPONSE_INVALID,
+                    )
+                )
+                continue
+            if isinstance(result, LLMRuntimeLimitError):
+                outcome.failures.append(
+                    BatchFailure(
+                        batch=batch,
+                        error_class=type(result).__name__,
+                        reason=LedgerReason.RUNTIME_LIMIT,
+                    )
                 )
                 continue
             if isinstance(result, (ValueError, NotImplementedError)):
                 raise result
             if isinstance(result, BaseException):
-                logger.warning("LLM batch failed for %s: %s", batch.file_label, result)
+                logger.warning(
+                    "LLM batch failed for %s (%s)", batch.file_label, type(result).__name__
+                )
                 outcome.failures.append(
-                    BatchFailure(batch=batch, error_class=type(result).__name__)
+                    BatchFailure(
+                        batch=batch,
+                        error_class=_provider_failure_class(result),
+                        reason=retry_outcome.reason,
+                    )
                 )
                 continue
             outcome.successful.append(result)

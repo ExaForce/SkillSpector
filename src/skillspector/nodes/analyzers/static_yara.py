@@ -25,24 +25,47 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import math
+import os
+import stat
+import threading
+import time
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yara  # type: ignore[import-not-found]
 
+from skillspector.constants import MAX_ANALYZABLE_FILE_BYTES
+from skillspector.input_handler import (
+    _FileOpenError,
+    _open_regular_file_no_follow,
+    _UnsafeFileError,
+)
 from skillspector.inspection_ledger import (
     InspectionLedgerEvent,
     LedgerOutcome,
     LedgerReason,
+    LedgerRecordType,
     analyzer_status_event,
     ledger_event,
 )
 from skillspector.logging_config import get_logger
-from skillspector.models import AnalyzerFinding, Location, Severity
-from skillspector.state import AnalyzerNodeResponse, SkillspectorState
+from skillspector.models import AnalyzerFinding, Finding, Location, Severity
+from skillspector.state import (
+    AnalyzerNodeResponse,
+    SkillspectorState,
+    transitive_remaining_seconds,
+)
 
-from .common import get_context, get_line_number
 from .pattern_defaults import PatternCategory
-from .static_runner import MAX_FILE_CHARS, analyzer_finding_to_finding
+from .static_runner import (
+    MAX_FINDINGS_PER_ANALYZER,
+    MAX_FINDINGS_PER_ARTIFACT,
+    MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT,
+    analyzer_finding_to_finding,
+)
 
 ANALYZER_ID = "static_yara"
 logger = get_logger(__name__)
@@ -62,33 +85,316 @@ _CATEGORY_MAP: dict[str, tuple[str, Severity]] = {
 _DEFAULT_RULE_ID = "YR4"
 _DEFAULT_SEVERITY = Severity.MEDIUM
 _DEFAULT_CONFIDENCE = 0.7
+_DESTRUCTIVE_AUTONOMY_NAMESPACE = "agent_skills"
+_DESTRUCTIVE_AUTONOMY_RULE = "agent_skill_destructive_autonomous_actions"
+_MAX_DESTRUCTIVE_AUTONOMY_LINE_DISTANCE = 3
+MAX_YARA_MATCH_INSTANCES_PER_RULE = 4_096
+MAX_YARA_RULE_FILES = 1_024
+MAX_YARA_RULE_DIRECTORY_ENTRIES = 10_000
+MAX_YARA_RULE_TRAVERSAL_DEPTH = 64
+MAX_YARA_RULE_FILE_BYTES = 1 * 1024 * 1024
+MAX_YARA_RULE_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_YARA_MATCH_FINGERPRINT_BYTES_PER_FILE = MAX_ANALYZABLE_FILE_BYTES
+MAX_YARA_RULE_LOAD_SECONDS = 5.0
 
-# Module-level cache keyed by a content hash of all rule directories.
-_compiled_rules: yara.Rules | None = None
-_rules_hash: str | None = None
+
+@dataclass(frozen=True, slots=True)
+class _YaraRuleResourceLimitError(Exception):
+    """Sanitized resource signal for optional and built-in rule materialization."""
+
+    reason: LedgerReason
+    metrics: dict[str, int | float]
+
+
+@dataclass(frozen=True, slots=True)
+class _YaraRuleLoadBudget:
+    """Bound active rule work while retaining the workflow's wall-clock deadline.
+
+    Analyzer nodes run concurrently.  A CPU-heavy sibling can prevent this Python
+    thread from being scheduled for several seconds, which must not consume the
+    rule loader's own processing allowance.  The enclosing workflow wall-clock
+    deadline remains authoritative during such scheduler contention.
+    """
+
+    active_started_at: float
+    active_limit_seconds: float
+    workflow_started_at: float
+    workflow_limit_seconds: float
+
+
+_RULE_LOAD_DEADLINE: ContextVar[_YaraRuleLoadBudget | None] = ContextVar(
+    "skillspector_yara_rule_load_deadline", default=None
+)
+
+
+def _new_rule_load_budget(
+    active_limit_seconds: float,
+    *,
+    workflow_limit_seconds: float,
+    workflow_started_at: float | None = None,
+) -> _YaraRuleLoadBudget:
+    """Create one active-processing budget nested inside a wall-clock budget."""
+    return _YaraRuleLoadBudget(
+        active_started_at=time.thread_time(),
+        active_limit_seconds=active_limit_seconds,
+        workflow_started_at=(
+            time.monotonic() if workflow_started_at is None else workflow_started_at
+        ),
+        workflow_limit_seconds=workflow_limit_seconds,
+    )
+
+
+def _check_rule_load_budget(budget: _YaraRuleLoadBudget) -> None:
+    """Raise a sanitized signal when either rule-load deadline is exhausted."""
+    workflow_elapsed = max(0.0, time.monotonic() - budget.workflow_started_at)
+    if workflow_elapsed >= budget.workflow_limit_seconds:
+        raise _YaraRuleResourceLimitError(
+            LedgerReason.RUNTIME_LIMIT,
+            {
+                "observed_seconds": workflow_elapsed,
+                "limit_seconds": budget.workflow_limit_seconds,
+            },
+        )
+
+    active_elapsed = max(0.0, time.thread_time() - budget.active_started_at)
+    if active_elapsed >= budget.active_limit_seconds:
+        raise _YaraRuleResourceLimitError(
+            LedgerReason.RUNTIME_LIMIT,
+            {
+                "observed_seconds": active_elapsed,
+                "limit_seconds": budget.active_limit_seconds,
+            },
+        )
+
+
+def _enforce_rule_load_deadline() -> None:
+    """Cooperatively stop rule discovery/materialization/compilation at its deadline."""
+    budget = _RULE_LOAD_DEADLINE.get()
+    if budget is not None:
+        _check_rule_load_budget(budget)
+
+
+@dataclass(frozen=True, slots=True)
+class _RuleCacheEntry:
+    """One compiled rule set, the hash it came from, and its own dropped-file count.
+
+    Frozen, and only ever published by replacing :data:`_rule_cache` wholesale,
+    so the three halves cannot drift apart. They used to be three independent
+    globals, and the non-populating paths of :func:`_load_rules` wrote the skip
+    count while leaving the compiled rules and their hash in place. A later
+    request for that stale hash then hit the cache and returned those rules
+    paired with the intervening load's count -- zero, when the intervening load
+    found no rule files at all -- so a rule set that had silently dropped a
+    detector reported a complete scan, which is the false-clean result #554 is
+    about.
+    """
+
+    rules: yara.Rules
+    rules_hash: str
+    skipped_count: int
+
+
+# Module-level cache keyed by a content hash of all rule directories. ``None``
+# means nothing usable is cached; there is deliberately no way to represent a
+# half-populated cache, so every non-populating load path simply clears it.
+_rule_cache: _RuleCacheEntry | None = None
+
+# Not cache state: the skip count of whichever load most recently ran, published
+# under ``_RULES_LOCK`` so :func:`load_rules_with_skips` can read it inside the
+# same transaction that produced it. On a cache hit it is assigned *from the
+# cache entry*, so it always describes the rules actually returned.
+_rules_skipped_count: int = 0
+
+# Reentrant so the load-and-read transaction in :func:`load_rules_with_skips`
+# can hold it across its own call to :func:`_load_rules`.
+_RULES_LOCK = threading.RLock()
+
+
+class _RulesLockWithinDeadline:
+    """Hold :data:`_RULES_LOCK`, waiting no longer than the caller's rule-load deadline.
+
+    An unconditional wait cannot honour :data:`_RULE_LOAD_DEADLINE`: a scan whose
+    budget has expired would sit behind an unrelated, slow rule load in another
+    MCP/graph request for as long as that load takes. The wait is bounded by
+    the workflow wall-clock deadline (waiting consumes no thread CPU, so the
+    active-processing allowance cannot bound it), and expiry raises the same
+    ``runtime_limit`` signal the loader already raises at its other deadline
+    checks, which :func:`node` reports as partial work.
+
+    Without a deadline (direct callers outside :func:`node`) this blocks as it
+    always did. The lock is reentrant, so a thread that already holds it (the
+    nested :func:`_load_rules` call inside :func:`load_rules_with_skips`)
+    re-acquires it at once whatever time remains.
+
+    A plain class rather than :func:`contextlib.contextmanager`: the generator
+    form re-raises a body exception by assigning its ``__traceback__``, which a
+    frozen, slotted :class:`_YaraRuleResourceLimitError` rejects with a
+    ``TypeError``, so every rule-load limit raised under the lock would surface
+    as a crash instead of its partial result.
+    """
+
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        budget = _RULE_LOAD_DEADLINE.get()
+        if budget is None:
+            _RULES_LOCK.acquire()
+            return
+        elapsed = max(0.0, time.monotonic() - budget.workflow_started_at)
+        remaining = budget.workflow_limit_seconds - elapsed
+        acquired = (
+            _RULES_LOCK.acquire(timeout=remaining)
+            if remaining > 0
+            else _RULES_LOCK.acquire(blocking=False)
+        )
+        if not acquired:
+            raise _YaraRuleResourceLimitError(
+                LedgerReason.RUNTIME_LIMIT,
+                {
+                    "observed_seconds": max(0.0, time.monotonic() - budget.workflow_started_at),
+                    "limit_seconds": budget.workflow_limit_seconds,
+                },
+            )
+
+    def __exit__(self, *exc_info: object) -> None:
+        _RULES_LOCK.release()
 
 
 def _collect_rule_files(*dirs: Path) -> list[Path]:
-    """Collect all YARA rule files under one or more directories, sorted for determinism."""
-    files: set[Path] = set()
-    for d in dirs:
-        if not d.is_dir():
+    """Collect YARA files with bounded no-follow deterministic traversal."""
+    files: list[Path] = []
+    seen: set[Path] = set()
+    entries_seen = 0
+    budget = _RULE_LOAD_DEADLINE.get() or _new_rule_load_budget(
+        MAX_YARA_RULE_LOAD_SECONDS,
+        workflow_limit_seconds=MAX_YARA_RULE_LOAD_SECONDS,
+    )
+
+    def check_deadline() -> None:
+        _check_rule_load_budget(budget)
+
+    suffixes = tuple(pattern.removeprefix("*") for pattern in _RULE_EXTENSIONS)
+    for root in dirs:
+        try:
+            root_stat = root.stat(follow_symlinks=False)
+        except FileNotFoundError:
             continue
-        for ext in _RULE_EXTENSIONS:
-            files.update(d.rglob(ext))
-    return sorted(files)
+        except OSError as exc:
+            raise _YaraRuleResourceLimitError(LedgerReason.READ_ERROR, {}) from exc
+        if not stat.S_ISDIR(root_stat.st_mode):
+            continue
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack:
+            check_deadline()
+            directory, depth = stack.pop()
+            if depth > MAX_YARA_RULE_TRAVERSAL_DEPTH:
+                raise _YaraRuleResourceLimitError(
+                    LedgerReason.TRAVERSAL_DEPTH_LIMIT,
+                    {
+                        "observed_depth": depth,
+                        "limit_depth": MAX_YARA_RULE_TRAVERSAL_DEPTH,
+                    },
+                )
+            try:
+                with os.scandir(directory) as scanner:
+                    entries: list[os.DirEntry[str]] = []
+                    for entry in scanner:
+                        check_deadline()
+                        entries_seen += 1
+                        if entries_seen > MAX_YARA_RULE_DIRECTORY_ENTRIES:
+                            raise _YaraRuleResourceLimitError(
+                                LedgerReason.ARTIFACT_COUNT_LIMIT,
+                                {
+                                    "observed_artifacts": entries_seen,
+                                    "limit_artifacts": MAX_YARA_RULE_DIRECTORY_ENTRIES,
+                                },
+                            )
+                        entries.append(entry)
+            except _YaraRuleResourceLimitError:
+                raise
+            except OSError as exc:
+                raise _YaraRuleResourceLimitError(LedgerReason.READ_ERROR, {}) from exc
+
+            child_directories: list[tuple[Path, int]] = []
+            for entry in sorted(entries, key=lambda item: (item.name.casefold(), item.name)):
+                check_deadline()
+                try:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise _YaraRuleResourceLimitError(LedgerReason.READ_ERROR, {}) from exc
+                if stat.S_ISLNK(entry_stat.st_mode):
+                    continue
+                path = Path(entry.path)
+                if stat.S_ISDIR(entry_stat.st_mode):
+                    child_directories.append((path, depth + 1))
+                    continue
+                if not stat.S_ISREG(entry_stat.st_mode) or not entry.name.endswith(suffixes):
+                    continue
+                if path in seen:
+                    continue
+                seen.add(path)
+                files.append(path)
+                if len(files) > MAX_YARA_RULE_FILES:
+                    raise _YaraRuleResourceLimitError(
+                        LedgerReason.ARTIFACT_COUNT_LIMIT,
+                        {
+                            "observed_artifacts": len(files),
+                            "limit_artifacts": MAX_YARA_RULE_FILES,
+                        },
+                    )
+            stack.extend(reversed(child_directories))
+    return files
 
 
-def _content_hash(rule_files: list[Path]) -> str:
+def _read_rule_bytes_cache(rule_files: list[Path]) -> dict[Path, bytes]:
+    """Read exact rule bytes once under per-file, aggregate, and deadline caps."""
+    raw_cache: dict[Path, bytes] = {}
+    total_bytes = 0
+    budget = _RULE_LOAD_DEADLINE.get() or _new_rule_load_budget(
+        MAX_YARA_RULE_LOAD_SECONDS,
+        workflow_limit_seconds=MAX_YARA_RULE_LOAD_SECONDS,
+    )
+    for path in rule_files:
+        _check_rule_load_budget(budget)
+        try:
+            with _open_regular_file_no_follow(path) as source:
+                data = source.read(MAX_YARA_RULE_FILE_BYTES + 1)
+        except (OSError, _FileOpenError, _UnsafeFileError) as exc:
+            raise _YaraRuleResourceLimitError(LedgerReason.READ_ERROR, {}) from exc
+        if len(data) > MAX_YARA_RULE_FILE_BYTES:
+            raise _YaraRuleResourceLimitError(
+                LedgerReason.SIZE_LIMIT,
+                {
+                    "observed_bytes": len(data),
+                    "limit_bytes": MAX_YARA_RULE_FILE_BYTES,
+                },
+            )
+        total_bytes += len(data)
+        if total_bytes > MAX_YARA_RULE_TOTAL_BYTES:
+            raise _YaraRuleResourceLimitError(
+                LedgerReason.TOTAL_BYTES_LIMIT,
+                {
+                    "observed_bytes": total_bytes,
+                    "limit_bytes": MAX_YARA_RULE_TOTAL_BYTES,
+                },
+            )
+        raw_cache[path] = data
+    return raw_cache
+
+
+def _content_hash(rule_files: list[Path], raw_cache: dict[Path, bytes] | None = None) -> str:
     """Hash over rule file paths and content for cache invalidation.
 
     Uses actual file content (not just size) so that edits which preserve
     file length still invalidate the cache.
     """
+    if raw_cache is None:
+        raw_cache = _read_rule_bytes_cache(rule_files)
     h = hashlib.sha256()
     for p in rule_files:
+        _enforce_rule_load_deadline()
         h.update(str(p).encode())
-        h.update(p.read_bytes())
+        h.update(raw_cache[p])
     return h.hexdigest()
 
 
@@ -100,41 +406,93 @@ def _rule_namespace(rule_file: Path) -> str:
     return rule_file.stem
 
 
-def _read_rule_source(rule_file: Path) -> str:
+def _read_rule_source(rule_file: Path, data: bytes | None = None) -> str:
     """Read a YARA rule source, decoding embedded packaged rules when needed."""
+    if data is None:
+        data = _read_rule_bytes_cache([rule_file])[rule_file]
     if not rule_file.name.endswith(_ENCODED_RULE_SUFFIXES):
-        return rule_file.read_text(encoding="utf-8")
+        return data.decode("utf-8")
 
-    encoded_source = rule_file.read_text(encoding="utf-8")
+    encoded_source = data.decode("utf-8")
     return base64.b64decode("".join(encoded_source.split())).decode("utf-8")
 
 
+#: Cap on how much of a decode/compile error is echoed into logs. Rule sources
+#: are attacker-influenced when ``--yara-rules-dir`` points at untrusted content,
+#: and YARA syntax errors can quote the offending source line, so the reason is
+#: truncated rather than passed through whole.
+MAX_RULE_REJECTION_REASON_CHARS = 200
+
+
+def _bounded_rejection_reason(exc: Exception) -> str:
+    """Return a single-line, length-capped description of a rule rejection."""
+    reason = " ".join(str(exc).split())
+    if len(reason) > MAX_RULE_REJECTION_REASON_CHARS:
+        reason = f"{reason[:MAX_RULE_REJECTION_REASON_CHARS]}..."
+    return reason or exc.__class__.__name__
+
+
 def _build_namespace_map(
-    rule_files: list[Path], temp_dir: Path | None = None
+    rule_files: list[Path],
+    temp_dir: Path | None = None,
+    *,
+    raw_cache: dict[Path, bytes] | None = None,
+    namespace_files: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], int]:
-    """Build a {namespace: source} dict and count malformed rule files."""
+    """Build a {namespace: source} dict and count malformed rule files.
+
+    If ``namespace_files`` is given it is populated with ``{namespace: filename}``
+    so a later compile failure can name the file the operator has to fix -- a
+    namespace has its extension stripped, so it is not a usable filename on its
+    own. Passed in rather than returned to keep this function's two-value
+    signature, which existing callers and tests unpack directly.
+    """
     del temp_dir
     sources: dict[str, str] = {}
     skipped = 0
+    if raw_cache is None:
+        raw_cache = _read_rule_bytes_cache(rule_files)
     for rf in rule_files:
+        _enforce_rule_load_deadline()
         ns = _rule_namespace(rf)
         if ns in sources:
             ns = f"{rf.parent.name}/{ns}"
+        if namespace_files is not None:
+            namespace_files[ns] = rf.name
         try:
-            sources[ns] = _read_rule_source(rf)
+            sources[ns] = _read_rule_source(rf, raw_cache[rf])
         except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
             skipped += 1
-            logger.debug("%s: skipping malformed encoded rule %s: %s", ANALYZER_ID, rf, exc)
+            # WARNING, not DEBUG: a dropped rule silently removes a detector, so
+            # the operator has to be able to identify and repair the file from a
+            # default-level run (#554). The filename is named explicitly because
+            # the ledger event is scoped to the rule set, not to one file.
+            logger.warning(
+                "%s: rejected rule file %s (could not decode): %s",
+                ANALYZER_ID,
+                rf.name,
+                _bounded_rejection_reason(exc),
+            )
     return sources, skipped
 
 
-def _compile_rules(sources: dict[str, str]) -> tuple[yara.Rules | None, int]:
+def _compile_rules(
+    sources: dict[str, str],
+    *,
+    namespace_files: dict[str, str] | None = None,
+) -> tuple[yara.Rules | None, int]:
     """Compile YARA rules from a namespace map. Falls back to per-source compilation on error.
+
+    ``namespace_files`` maps namespace to filename so a rejection can name the
+    file the operator has to fix rather than its extension-stripped namespace.
 
     Returns (compiled_rules, skipped_count).
     """
+    _enforce_rule_load_deadline()
     try:
-        return yara.compile(sources=sources), 0
+        compiled = yara.compile(sources=sources, includes=False)
+        _enforce_rule_load_deadline()
+        return compiled, 0
     except yara.SyntaxError:
         pass
 
@@ -142,14 +500,24 @@ def _compile_rules(sources: dict[str, str]) -> tuple[yara.Rules | None, int]:
     good: dict[str, str] = {}
     skipped = 0
     for ns, source in sources.items():
+        _enforce_rule_load_deadline()
         try:
-            yara.compile(source=source)
+            yara.compile(source=source, includes=False)
             good[ns] = source
         except (yara.SyntaxError, yara.Error) as exc:
             skipped += 1
-            logger.debug("%s: skipping %s: %s", ANALYZER_ID, ns, exc)
+            # WARNING for the same reason as the decode path above: without it a
+            # broken detector disappears with no default-level trace (#554).
+            logger.warning(
+                "%s: rejected rule file %s (could not compile): %s",
+                ANALYZER_ID,
+                (namespace_files or {}).get(ns, ns),
+                _bounded_rejection_reason(exc),
+            )
 
-    compiled = yara.compile(sources=good) if good else None
+    _enforce_rule_load_deadline()
+    compiled = yara.compile(sources=good, includes=False) if good else None
+    _enforce_rule_load_deadline()
     return compiled, skipped
 
 
@@ -157,52 +525,333 @@ def _load_rules(extra_dir: Path | None = None) -> yara.Rules | None:
     """Compile YARA rules from built-in and optional user-supplied directories.
 
     Results are cached at module level and reused if directory contents haven't changed.
+
+    Rule files that fail to decode (malformed base64) or fail to compile (YARA
+    syntax errors) are dropped from the active rule set. The count is recorded
+    in the module-level ``_rules_skipped_count`` (read via
+    :func:`rules_skipped_count`) rather than returned here, so this keeps its
+    original single-value signature and every existing
+    ``monkeypatch.setattr(static_yara, "_load_rules", ...)`` test double stays
+    valid; callers that care about the skip count must surface it themselves
+    or a scan can report ``completed``/SAFE while some of its own detections
+    never ran (#554).
+
+    A successful load publishes rules, hash and count together as one
+    :class:`_RuleCacheEntry`, and every path that does not produce usable rules
+    clears that entry outright. Both halves matter: without the first a cache
+    hit could answer with another load's count, and without the second the
+    stale rules would stay reachable under their old hash.
+
+    Callers should prefer :func:`load_rules_with_skips`, which returns both
+    halves as one value; reading the count separately after this returns is
+    racy across concurrent scans.
     """
-    global _compiled_rules, _rules_hash  # noqa: PLW0603
+    global _rule_cache, _rules_skipped_count  # noqa: PLW0603
 
-    dirs = [_BUILTIN_RULES_DIR]
-    if extra_dir and extra_dir.is_dir():
-        dirs.append(extra_dir)
-    elif extra_dir:
-        logger.warning("%s: user rules directory %s does not exist", ANALYZER_ID, extra_dir)
+    with _RulesLockWithinDeadline():
+        # Cleared up front so that a load which raises part way through cannot
+        # leave a previous load's total readable through
+        # :func:`rules_skipped_count`. Every return path below assigns its own.
+        # ``_rule_cache`` is deliberately *not* cleared here: an entry is
+        # self-consistent, so on an exception it stays a valid answer for its
+        # own hash rather than forcing a needless recompile.
+        _rules_skipped_count = 0
 
-    rule_files = _collect_rule_files(*dirs)
-    if not rule_files:
-        logger.info("%s: no YARA rule files found", ANALYZER_ID)
-        return None
+        dirs = [_BUILTIN_RULES_DIR]
+        if extra_dir and extra_dir.is_dir():
+            dirs.append(extra_dir)
+        elif extra_dir:
+            logger.warning("%s: user rules directory %s does not exist", ANALYZER_ID, extra_dir)
 
-    current_hash = _content_hash(rule_files)
-    if _compiled_rules is not None and _rules_hash == current_hash:
-        return _compiled_rules
+        rule_files = _collect_rule_files(*dirs)
+        if not rule_files:
+            logger.info("%s: no YARA rule files found", ANALYZER_ID)
+            # Non-populating: discard the entry instead of leaving the previous
+            # rules cached under their old hash. Keeping them would let the next
+            # request for that hash return them alongside this load's zero.
+            _rule_cache = None
+            return None
 
-    sources, materialize_skipped = _build_namespace_map(rule_files)
-    compiled, compile_skipped = _compile_rules(sources)
-    skipped = materialize_skipped + compile_skipped
+        raw_cache = _read_rule_bytes_cache(rule_files)
+        current_hash = _content_hash(rule_files, raw_cache)
+        cached = _rule_cache
+        if cached is not None and cached.rules_hash == current_hash:
+            # The count is taken from the entry, so it describes these rules and
+            # not whichever load happened to run in between.
+            _rules_skipped_count = cached.skipped_count
+            return cached.rules
 
-    if compiled is None:
-        logger.warning("%s: failed to compile any YARA rules", ANALYZER_ID)
-        return None
+        namespace_files: dict[str, str] = {}
+        sources, materialize_skipped = _build_namespace_map(
+            rule_files, raw_cache=raw_cache, namespace_files=namespace_files
+        )
+        compiled, compile_skipped = _compile_rules(sources, namespace_files=namespace_files)
+        skipped = materialize_skipped + compile_skipped
+        _rules_skipped_count = skipped
 
-    _compiled_rules = compiled
-    _rules_hash = current_hash
-    loaded = len(sources) - compile_skipped
-    logger.info("%s: compiled %d YARA rule file(s) (%d skipped)", ANALYZER_ID, loaded, skipped)
-    return compiled
+        if compiled is None:
+            logger.warning("%s: failed to compile any YARA rules", ANALYZER_ID)
+            # Non-populating for the same reason as the no-rule-files path above.
+            _rule_cache = None
+            return None
+
+        _rule_cache = _RuleCacheEntry(
+            rules=compiled,
+            rules_hash=current_hash,
+            skipped_count=skipped,
+        )
+        loaded = len(sources) - compile_skipped
+        logger.info("%s: compiled %d YARA rule file(s) (%d skipped)", ANALYZER_ID, loaded, skipped)
+        return compiled
 
 
-def _extract_match_strings(match: yara.Match) -> tuple[int, str | None]:
+def load_rules_with_skips(extra_dir: Path | None = None) -> tuple[yara.Rules | None, int]:
+    """Load rules and return them with their own skip count, as one value.
+
+    The two halves must be obtained in a single locked transaction. Reading the
+    count separately after :func:`_load_rules` returns lets two concurrent
+    MCP/graph scans interleave: scan A loads rule set A, scan B loads rule set B
+    and overwrites the module-level count, then scan A reads B's count. Scan A
+    would then run rules A while reporting B's skip total -- and if B skipped
+    nothing, A reports ``completed`` even though one of A's own rules was
+    dropped, which is exactly the false-clean result #554 is about.
+
+    :func:`_load_rules` is called through the module global so existing
+    ``monkeypatch.setattr(static_yara, "_load_rules", ...)`` doubles still apply.
+
+    The lock wait is bounded by the caller's rule-load deadline (see
+    :class:`_RulesLockWithinDeadline`), so a scan queued behind another
+    scan's slow load returns its ``runtime_limit`` result on time instead of
+    waiting the other load out. The snapshot stays atomic either way: rules
+    and count are still read inside one hold of the lock, or not at all.
+    """
+    with _RulesLockWithinDeadline():
+        rules = _load_rules(extra_dir)
+        return rules, _rules_skipped_count
+
+
+def rules_skipped_count() -> int:
+    """Return how many rule files the rules from the most recent load dropped.
+
+    On a cache hit this is the cached entry's own count, not zero: the whole
+    point is that the number travels with the rules it describes, so a rule set
+    that dropped a detector keeps reporting it on every later cache hit.
+
+    Retained for callers that already hold :data:`_RULES_LOCK` or run
+    single-threaded. Anything reading this straight after :func:`_load_rules`
+    should use :func:`load_rules_with_skips` instead.
+    """
+    with _RULES_LOCK:
+        return _rules_skipped_count
+
+
+def _bounded_match_instances(
+    match: yara.Match,
+) -> tuple[list[tuple[str, object]], bool]:
+    """Materialize only a bounded prefix of one rule's string instances."""
+    instances: list[tuple[str, object]] = []
+    for string_match in match.strings or []:
+        identifier = str(string_match.identifier)
+        for instance in string_match.instances or []:
+            if len(instances) >= MAX_YARA_MATCH_INSTANCES_PER_RULE:
+                return instances, True
+            instances.append((identifier, instance))
+    return instances, False
+
+
+def _extract_match_strings(instances: list[tuple[str, object]]) -> tuple[int, str | None]:
     """Extract the first match offset and a joined matched-text snippet from a YARA match."""
-    first_offset = 0
+    first_offset: int | None = None
     parts: list[str] = []
-    for sd in match.strings or []:
-        for inst in sd.instances or []:
-            if first_offset == 0:
-                first_offset = inst.offset
-            matched_bytes = inst.matched_data
-            if isinstance(matched_bytes, bytes):
-                parts.append(matched_bytes.decode("utf-8", errors="replace"))
+    output_characters = 0
+    for _identifier, instance in instances:
+        offset = int(getattr(instance, "offset", 0))
+        if first_offset is None or offset < first_offset:
+            first_offset = offset
+        matched_bytes = getattr(instance, "matched_data", None)
+        if isinstance(matched_bytes, bytes) and output_characters < 200:
+            # Four source bytes per remaining output character is enough for
+            # valid UTF-8 and keeps a malicious wide YARA match bounded before
+            # decoding. Replacement decoding is sliced again below.
+            remaining = 200 - output_characters
+            part = matched_bytes[: remaining * 4].decode("utf-8", errors="replace")[:remaining]
+            parts.append(part)
+            output_characters += len(part)
     matched_text = "; ".join(parts)[:200] if parts else None
-    return first_offset, matched_text
+    return first_offset if first_offset is not None else 0, matched_text
+
+
+class _YaraFingerprintLimitError(RuntimeError):
+    """Signal that complete-match hashing exhausted its per-file byte budget."""
+
+    def __init__(self, observed_bytes: int, limit_bytes: int) -> None:
+        super().__init__("YARA full-match fingerprint byte budget exceeded")
+        self.observed_bytes = observed_bytes
+        self.limit_bytes = limit_bytes
+
+
+@dataclass
+class _YaraFingerprintBudget:
+    """Bound complete-match hashing and cache repeated source spans."""
+
+    limit_bytes: int
+    hashed_bytes: int = 0
+    span_digests: dict[tuple[int, int], bytes] = field(default_factory=dict)
+
+    def digest(
+        self,
+        data: bytes,
+        offset: int,
+        matched_length: int,
+        matched_data: bytes,
+    ) -> bytes:
+        end = offset + matched_length
+        if offset >= 0 and end <= len(data):
+            span = (offset, matched_length)
+            cached = self.span_digests.get(span)
+            if cached is not None:
+                return cached
+            payload = memoryview(data)[offset:end]
+        else:
+            span = None
+            payload = memoryview(matched_data)
+
+        observed_bytes = self.hashed_bytes + len(payload)
+        if observed_bytes > self.limit_bytes:
+            raise _YaraFingerprintLimitError(observed_bytes, self.limit_bytes)
+        payload_digest = hashlib.sha256(payload).digest()
+        self.hashed_bytes = observed_bytes
+        if span is not None:
+            self.span_digests[span] = payload_digest
+        return payload_digest
+
+
+def _match_instances_fingerprint(
+    rule_id: str,
+    match: yara.Match,
+    instances: list[tuple[str, object]],
+    data: bytes,
+    budget: _YaraFingerprintBudget,
+) -> str | None:
+    """Hash a concrete YARA rule's complete matches without retaining raw bytes."""
+    records: list[tuple[bytes, int, bytes]] = []
+    for identifier, instance in instances:
+        matched_data = getattr(instance, "matched_data", None)
+        if not isinstance(matched_data, bytes):
+            continue
+        offset = int(getattr(instance, "offset", 0))
+        matched_length = int(getattr(instance, "matched_length", len(matched_data)))
+        if matched_length < 0:
+            matched_length = len(matched_data)
+        records.append(
+            (
+                identifier.encode("utf-8", errors="surrogatepass"),
+                matched_length,
+                budget.digest(data, offset, matched_length, matched_data),
+            )
+        )
+    if not records:
+        return None
+
+    digest = hashlib.sha256()
+    digest.update(b"skillspector-yara-match-v1\x00")
+
+    def update_framed(value: bytes) -> None:
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+
+    update_framed(rule_id.encode("utf-8", errors="surrogatepass"))
+    update_framed(str(match.namespace).encode("utf-8", errors="surrogatepass"))
+    update_framed(str(match.rule).encode("utf-8", errors="surrogatepass"))
+    for identifier_bytes, matched_length, payload_digest in sorted(records):
+        update_framed(identifier_bytes)
+        digest.update(matched_length.to_bytes(8, "big", signed=False))
+        update_framed(payload_digest)
+    return digest.hexdigest()
+
+
+def _conservative_match_fingerprint(
+    rule_id: str,
+    match: yara.Match,
+    instances: list[tuple[str, object]],
+    file_path: str,
+) -> str:
+    """Identify a matched rule without retaining or hashing its raw payload."""
+    digest = hashlib.sha256()
+    digest.update(b"skillspector-yara-fallback-v1\x00")
+
+    def update_framed(value: bytes) -> None:
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+
+    update_framed(rule_id.encode("utf-8", errors="surrogatepass"))
+    update_framed(str(match.namespace).encode("utf-8", errors="surrogatepass"))
+    update_framed(str(match.rule).encode("utf-8", errors="surrogatepass"))
+    update_framed(file_path.encode("utf-8", errors="surrogatepass"))
+    records = sorted(
+        (
+            identifier,
+            int(getattr(instance, "offset", 0)),
+            max(0, int(getattr(instance, "matched_length", 0))),
+        )
+        for identifier, instance in instances
+    )
+    for identifier, offset, matched_length in records:
+        update_framed(identifier.encode("utf-8", errors="surrogatepass"))
+        digest.update(offset.to_bytes(8, "big", signed=True))
+        digest.update(matched_length.to_bytes(8, "big", signed=False))
+    return f"fallback-sha256:{digest.hexdigest()}"
+
+
+def _line_number_from_byte_offset(data: bytes, offset: int) -> int:
+    """Return the 1-based line number for a YARA byte offset in *data*."""
+    return data[:offset].count(b"\n") + 1
+
+
+def _cached_line_number(data: bytes, offset: int, cache: dict[int, int]) -> int:
+    """Return a cached line number without allocating a byte prefix."""
+    if offset not in cache:
+        cache[offset] = data.count(b"\n", 0, offset) + 1
+    return cache[offset]
+
+
+def _bounded_context(data: bytes, offset: int) -> str:
+    """Render a small local byte window around a YARA match."""
+    start = max(0, offset - 400)
+    end = min(len(data), offset + 600)
+    return data[start:end].decode("utf-8", errors="replace")[:1000]
+
+
+def _has_local_destructive_autonomy_evidence(
+    instances: list[tuple[str, object]],
+    data: bytes,
+    line_cache: dict[int, int],
+) -> bool:
+    """Require destructive and autonomy evidence to occur in one local context.
+
+    YARA string conditions are file-wide. Without this post-match check, a
+    scoped workspace reset near the start of a long skill combines with unrelated
+    prose such as "do not prompt per file" much later and becomes a false HIGH.
+    Root deletion remains blocking without autonomy evidence, matching the rule's
+    explicit condition.
+    """
+    destructive_lines: list[int] = []
+    autonomy_lines: list[int] = []
+    for identifier, instance in instances:
+        offset = int(getattr(instance, "offset", 0))
+        line = _cached_line_number(data, offset, line_cache)
+        if identifier == "$destructive_rm_root":
+            return True
+        if identifier.startswith("$destructive_"):
+            destructive_lines.append(line)
+        elif identifier.startswith("$autonomy_"):
+            autonomy_lines.append(line)
+
+    return any(
+        abs(destructive_line - autonomy_line) <= _MAX_DESTRUCTIVE_AUTONOMY_LINE_DISTANCE
+        for destructive_line in destructive_lines
+        for autonomy_line in autonomy_lines
+    )
 
 
 def _parse_meta(match: yara.Match) -> tuple[str, Severity, float, str | None]:
@@ -234,39 +883,272 @@ def _build_message(rule_name: str, namespace: str, description: str | None) -> s
     return msg
 
 
-def _match_file(rules: yara.Rules, content: str, file_path: str) -> list[AnalyzerFinding]:
-    """Run compiled YARA rules against *content* and return AnalyzerFindings."""
-    data = content.encode("utf-8", errors="replace")
-    matches = rules.match(data=data)
+@dataclass(frozen=True)
+class _YaraFileResult:
+    findings: list[AnalyzerFinding]
+    reason: LedgerReason | None = None
+    metrics: dict[str, int | float] | None = None
+
+
+def _match_file(
+    rules: yara.Rules,
+    data: bytes | str,
+    file_path: str,
+    content: str | None = None,
+    *,
+    max_findings: int = MAX_FINDINGS_PER_ARTIFACT,
+    timeout_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> _YaraFileResult:
+    """Run compiled YARA rules against canonical raw bytes."""
+    if isinstance(data, str):
+        content = data if content is None else content
+        data = data.encode("utf-8", errors="replace")
+    if content is None:
+        content = data.decode("utf-8", errors="replace")
+    started_at = clock()
+    runtime_limit = MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT
+    if timeout_seconds is not None:
+        runtime_limit = min(runtime_limit, max(0.0, timeout_seconds))
+    # yara-python accepts only a positive whole-second engine timeout. Do not
+    # begin work that cannot be contained within the shared remaining budget.
+    if runtime_limit < 1.0:
+        return _YaraFileResult(
+            findings=[],
+            reason=LedgerReason.RUNTIME_LIMIT,
+            metrics={"observed_seconds": 0.0, "limit_seconds": runtime_limit},
+        )
+    deadline = started_at + runtime_limit
+    observed_matches = 0
+
+    def _match_callback(_match_data: dict[str, object]) -> int:
+        nonlocal observed_matches
+        observed_matches += 1
+        return int(
+            yara.CALLBACK_ABORT if observed_matches > max_findings else yara.CALLBACK_CONTINUE
+        )
+
+    matches = rules.match(
+        data=data,
+        callback=_match_callback,
+        which_callbacks=yara.CALLBACK_MATCHES,
+        # Round down so the engine timeout never exceeds the effective allowance.
+        timeout=max(1, math.floor(runtime_limit)),
+        # YARA still evaluates full rule conditions, but stops retaining every
+        # repeated string instance after the condition is decided. Without
+        # this, one-byte custom rules can materialize millions of instances.
+        fast=True,
+    )
 
     findings: list[AnalyzerFinding] = []
-    for match in matches:
+    instance_limited = False
+    line_cache: dict[int, int] = {}
+    fingerprint_budget = _YaraFingerprintBudget(max(0, MAX_YARA_MATCH_FINGERPRINT_BYTES_PER_FILE))
+    for match_index, match in enumerate(matches):
+        now = clock()
+        if now >= deadline:
+            return _YaraFileResult(
+                findings=findings,
+                reason=LedgerReason.RUNTIME_LIMIT,
+                metrics={
+                    "observed_seconds": max(0.0, now - started_at),
+                    "limit_seconds": runtime_limit,
+                },
+            )
+        if match_index >= max_findings:
+            observed_matches = max(observed_matches, match_index + 1)
+            break
+        instances, limited = _bounded_match_instances(match)
+        instance_limited = instance_limited or limited
+        if (
+            match.namespace == _DESTRUCTIVE_AUTONOMY_NAMESPACE
+            and match.rule == _DESTRUCTIVE_AUTONOMY_RULE
+            # A bounded-prefix hit cannot safely justify suppression. Retain
+            # the high-severity rule and mark this work item partial instead.
+            and not limited
+            and not _has_local_destructive_autonomy_evidence(instances, data, line_cache)
+        ):
+            logger.debug(
+                "%s: ignored cross-context destructive/autonomy match in %s",
+                ANALYZER_ID,
+                file_path,
+            )
+            continue
         rule_id, severity, confidence, description = _parse_meta(match)
-        first_offset, matched_text = _extract_match_strings(match)
+        first_offset, matched_text = _extract_match_strings(instances)
+        fingerprint_limit: _YaraFingerprintLimitError | None = None
+        try:
+            match_fingerprint = _match_instances_fingerprint(
+                rule_id,
+                match,
+                instances,
+                data,
+                fingerprint_budget,
+            )
+        except _YaraFingerprintLimitError as exc:
+            match_fingerprint = _conservative_match_fingerprint(
+                rule_id, match, instances, file_path
+            )
+            fingerprint_limit = exc
+        start_line = _cached_line_number(data, first_offset, line_cache)
 
         findings.append(
             AnalyzerFinding(
                 rule_id=rule_id,
                 message=_build_message(match.rule, match.namespace, description),
                 severity=severity,
-                location=Location(
-                    file=file_path, start_line=get_line_number(content, first_offset)
-                ),
+                location=Location(file=file_path, start_line=start_line),
                 confidence=confidence,
                 tags=[PatternCategory.YARA_MATCH.value],
-                context=get_context(content, first_offset),
+                context=_bounded_context(data, first_offset),
                 matched_text=matched_text,
+                match_fingerprint=match_fingerprint,
             )
         )
-    return findings
+        if fingerprint_limit is not None:
+            return _YaraFileResult(
+                findings=findings,
+                reason=LedgerReason.SIZE_LIMIT,
+                metrics={
+                    "observed_bytes": fingerprint_limit.observed_bytes,
+                    "limit_bytes": fingerprint_limit.limit_bytes,
+                },
+            )
+    finished_at = clock()
+    if finished_at >= deadline:
+        return _YaraFileResult(
+            findings=findings,
+            reason=LedgerReason.RUNTIME_LIMIT,
+            metrics={
+                "observed_seconds": max(0.0, finished_at - started_at),
+                "limit_seconds": runtime_limit,
+            },
+        )
+    if observed_matches > max_findings:
+        return _YaraFileResult(
+            findings=findings,
+            reason=LedgerReason.OUTPUT_LIMIT,
+            metrics={
+                "observed_findings": observed_matches,
+                "limit_findings": max_findings,
+            },
+        )
+    if instance_limited:
+        return _YaraFileResult(
+            findings=findings,
+            reason=LedgerReason.OUTPUT_LIMIT,
+            metrics={
+                "observed_records": MAX_YARA_MATCH_INSTANCES_PER_RULE + 1,
+                "limit_records": MAX_YARA_MATCH_INSTANCES_PER_RULE,
+            },
+        )
+    return _YaraFileResult(findings=findings)
 
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Run YARA rules against all skill artifacts and return findings."""
     extra_dir_str: str | None = state.get("yara_rules_dir")
     extra_dir = Path(extra_dir_str) if extra_dir_str else None
+    components: list[str] = state.get("components") or []
 
-    rules = _load_rules(extra_dir)
+    def _rule_limit_response(
+        reason: LedgerReason,
+        metrics: dict[str, int | float],
+    ) -> AnalyzerNodeResponse:
+        limit_events = [
+            ledger_event(
+                analyzer_id=ANALYZER_ID,
+                outcome=LedgerOutcome.PARTIAL,
+                phase="static",
+                path=path,
+                reason=reason,
+                observed_bytes=(
+                    int(metrics["observed_bytes"]) if "observed_bytes" in metrics else None
+                ),
+                limit_bytes=(int(metrics["limit_bytes"]) if "limit_bytes" in metrics else None),
+                observed_artifacts=(
+                    int(metrics["observed_artifacts"]) if "observed_artifacts" in metrics else None
+                ),
+                limit_artifacts=(
+                    int(metrics["limit_artifacts"]) if "limit_artifacts" in metrics else None
+                ),
+                observed_depth=(
+                    int(metrics["observed_depth"]) if "observed_depth" in metrics else None
+                ),
+                limit_depth=(int(metrics["limit_depth"]) if "limit_depth" in metrics else None),
+                observed_seconds=(
+                    float(metrics["observed_seconds"]) if "observed_seconds" in metrics else None
+                ),
+                limit_seconds=(
+                    float(metrics["limit_seconds"]) if "limit_seconds" in metrics else None
+                ),
+            )
+            for path in components
+        ]
+        return {
+            "findings": [],
+            "inspection_ledger": limit_events,
+            "analyzer_status_events": [
+                analyzer_status_event(
+                    analyzer_id=ANALYZER_ID,
+                    status="degraded",
+                    reason=reason,
+                    planned_work=[
+                        {
+                            "work_id": event["work_id"],
+                            "path": event["path"],
+                            "start_line": event["start_line"],
+                            "end_line": event["end_line"],
+                        }
+                        for event in limit_events
+                    ],
+                )
+            ],
+        }
+
+    workflow_load_started_at = time.monotonic()
+    initial_remaining = transitive_remaining_seconds(state)
+    if initial_remaining is not None and initial_remaining < 1.0:
+        return _rule_limit_response(
+            LedgerReason.RUNTIME_LIMIT,
+            {
+                "observed_seconds": 0.0,
+                "limit_seconds": max(0.0, initial_remaining),
+            },
+        )
+
+    rule_load_seconds = min(
+        MAX_YARA_RULE_LOAD_SECONDS,
+        max(0.0, initial_remaining)
+        if initial_remaining is not None
+        else MAX_YARA_RULE_LOAD_SECONDS,
+    )
+    workflow_load_seconds = (
+        max(0.0, initial_remaining) if initial_remaining is not None else MAX_YARA_RULE_LOAD_SECONDS
+    )
+    load_budget = _new_rule_load_budget(
+        rule_load_seconds,
+        workflow_limit_seconds=workflow_load_seconds,
+        workflow_started_at=workflow_load_started_at,
+    )
+    deadline_token = _RULE_LOAD_DEADLINE.set(load_budget)
+    try:
+        # One transaction: the skip count must describe *these* rules, not
+        # whatever a concurrent scan loaded in between.
+        rules, rules_skipped = load_rules_with_skips(extra_dir)
+    except _YaraRuleResourceLimitError as exc:
+        return _rule_limit_response(exc.reason, dict(exc.metrics))
+    finally:
+        _RULE_LOAD_DEADLINE.reset(deadline_token)
+    remaining_after_load = transitive_remaining_seconds(state)
+    if remaining_after_load is not None and remaining_after_load < 1.0:
+        return _rule_limit_response(
+            LedgerReason.RUNTIME_LIMIT,
+            {
+                "observed_seconds": max(0.0, time.monotonic() - load_budget.workflow_started_at),
+                "limit_seconds": workflow_load_seconds,
+            },
+        )
     if rules is None:
         logger.info("%s: 0 findings (no rules available)", ANALYZER_ID)
         return {
@@ -281,14 +1163,32 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             ],
         }
 
-    components: list[str] = state.get("components") or []
-    file_cache: dict[str, str] = state.get("file_cache") or {}
-    findings = []
+    file_cache: dict[str, str] = state.get("local_file_cache") or state.get("file_cache") or {}
+    raw_file_cache: dict[str, bytes] = state.get("raw_file_cache") or {}
+    findings: list[Finding] = []
     events: list[InspectionLedgerEvent] = []
 
-    for path in components:
+    for component_index, path in enumerate(components):
+        shared_remaining = transitive_remaining_seconds(state)
+        if shared_remaining is not None and shared_remaining < 1.0:
+            events.extend(
+                ledger_event(
+                    analyzer_id=ANALYZER_ID,
+                    outcome=LedgerOutcome.PARTIAL,
+                    phase="static",
+                    path=remaining_path,
+                    reason=LedgerReason.RUNTIME_LIMIT,
+                    observed_seconds=0.0,
+                    limit_seconds=max(0.0, shared_remaining),
+                )
+                for remaining_path in components[component_index:]
+            )
+            break
         content = file_cache.get(path)
-        if content is None:
+        data = raw_file_cache.get(path)
+        if data is None and content is not None:
+            data = content.encode("utf-8", errors="replace")
+        if data is None:
             events.append(
                 ledger_event(
                     analyzer_id=ANALYZER_ID,
@@ -299,30 +1199,47 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 )
             )
             continue
-        if len(content) > MAX_FILE_CHARS:
-            logger.debug(
-                "%s: skipping %s (exceeds %d-character limit)",
-                ANALYZER_ID,
-                path,
-                MAX_FILE_CHARS,
-            )
+        remaining = MAX_FINDINGS_PER_ANALYZER - len(findings)
+        if remaining <= 0:
             events.append(
                 ledger_event(
                     analyzer_id=ANALYZER_ID,
-                    outcome=LedgerOutcome.SKIPPED,
+                    outcome=LedgerOutcome.PARTIAL,
                     phase="static",
                     path=path,
-                    reason=LedgerReason.SIZE_LIMIT,
-                    observed_characters=len(content),
-                    limit_characters=MAX_FILE_CHARS,
-                    observed_bytes=len(content.encode("utf-8")),
+                    reason=LedgerReason.OUTPUT_LIMIT,
+                    observed_findings=len(findings) + 1,
+                    limit_findings=MAX_FINDINGS_PER_ANALYZER,
                 )
             )
             continue
         try:
-            path_findings = [
-                analyzer_finding_to_finding(af) for af in _match_file(rules, content, path)
-            ]
+            matched = _match_file(
+                rules,
+                data,
+                path,
+                content,
+                max_findings=min(MAX_FINDINGS_PER_ARTIFACT, remaining),
+                timeout_seconds=shared_remaining,
+                clock=time.monotonic,
+            )
+            path_findings = [analyzer_finding_to_finding(af) for af in matched.findings]
+        except yara.TimeoutError:
+            runtime_limit = MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT
+            if shared_remaining is not None:
+                runtime_limit = min(runtime_limit, max(0.0, shared_remaining))
+            events.append(
+                ledger_event(
+                    analyzer_id=ANALYZER_ID,
+                    outcome=LedgerOutcome.PARTIAL,
+                    phase="static",
+                    path=path,
+                    reason=LedgerReason.RUNTIME_LIMIT,
+                    observed_seconds=runtime_limit,
+                    limit_seconds=runtime_limit,
+                )
+            )
+            continue
         except Exception as exc:
             logger.warning("%s: match error on %s: %s", ANALYZER_ID, path, exc)
             events.append(
@@ -337,17 +1254,84 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             )
             continue
         findings.extend(path_findings)
+        metrics = matched.metrics or {}
         events.append(
             ledger_event(
                 analyzer_id=ANALYZER_ID,
-                outcome=LedgerOutcome.COMPLETED,
+                outcome=(
+                    LedgerOutcome.PARTIAL if matched.reason is not None else LedgerOutcome.COMPLETED
+                ),
                 phase="static",
                 path=path,
+                reason=matched.reason,
                 emitted_finding_ids=[finding.finding_id for finding in path_findings],
+                observed_bytes=(
+                    int(metrics["observed_bytes"]) if "observed_bytes" in metrics else None
+                ),
+                limit_bytes=(int(metrics["limit_bytes"]) if "limit_bytes" in metrics else None),
+                observed_findings=(
+                    int(metrics["observed_findings"]) if "observed_findings" in metrics else None
+                ),
+                limit_findings=(
+                    int(metrics["limit_findings"]) if "limit_findings" in metrics else None
+                ),
+                observed_records=(
+                    int(metrics["observed_records"]) if "observed_records" in metrics else None
+                ),
+                limit_records=(
+                    int(metrics["limit_records"]) if "limit_records" in metrics else None
+                ),
+                observed_seconds=(
+                    float(metrics["observed_seconds"]) if "observed_seconds" in metrics else None
+                ),
+                limit_seconds=(
+                    float(metrics["limit_seconds"]) if "limit_seconds" in metrics else None
+                ),
             )
         )
 
     logger.info("%s: %d findings", ANALYZER_ID, len(findings))
+    if rules_skipped:
+        # A rule that fails to compile or decode is dropped from the active
+        # set with no per-file signal: every scanned component can still
+        # report COMPLETED, because the rule that would have flagged it
+        # simply never ran. Surface that as its own ledger event, scoped to
+        # the rule directory rather than a skill file, so it isn't silently
+        # absorbed into a clean-looking events list (#554).
+        events.append(
+            ledger_event(
+                # analyzer_id is deliberately omitted. ledger_event derives the
+                # work identity as ``analyzer_id or f"{record_type}:{phase}"``,
+                # so passing it would identify this event as
+                # ``static_yara`` + path -- identical to the planned work item
+                # for a *scanned component of the same name*. A skill file
+                # literally named ``yara_rules`` then collides with this event,
+                # both planned targets resolve to two matching events, and
+                # reconciliation raises a fatal ``unaccounted_work`` instead of
+                # the nonfatal partial scan this is meant to record. Falling
+                # back to ``rule_set:static`` makes the identity disjoint from
+                # every analyzer work item by construction, so no choice of
+                # filename can collide -- renaming the synthetic path alone
+                # would only move the collision to the next unlucky name.
+                outcome=LedgerOutcome.PARTIAL,
+                # RULE_SET, not SYSTEM: SYSTEM rows describe real artifacts
+                # and feed path-keyed accounting (per-component coverage and
+                # AE1 reference findings). This row describes the rule set,
+                # so finalization excludes it from that accounting by type,
+                # and a benign file named ``yara_rules`` cannot be charged
+                # with this partial outcome.
+                record_type=LedgerRecordType.RULE_SET,
+                phase="static",
+                # Not a scanned skill file: a report-safe label for the rule
+                # set. Ledger paths must be relative POSIX paths, and the real
+                # rules directory (builtin or --yara-rules-dir) is absolute, so
+                # it cannot be used here.
+                path="yara_rules/",
+                reason=LedgerReason.READ_ERROR,
+                observed_artifacts=rules_skipped,
+                limit_artifacts=0,
+            )
+        )
     if not events:
         status = analyzer_status_event(
             analyzer_id=ANALYZER_ID,
@@ -361,7 +1345,10 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 "failed"
                 if any(event["outcome"] is LedgerOutcome.FAILED for event in events)
                 else "degraded"
-                if any(event["outcome"] is LedgerOutcome.SKIPPED for event in events)
+                if any(
+                    event["outcome"] in {LedgerOutcome.PARTIAL, LedgerOutcome.SKIPPED}
+                    for event in events
+                )
                 else "completed"
             ),
             planned_work=[
