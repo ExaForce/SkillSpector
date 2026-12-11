@@ -1,7 +1,6 @@
 """Sequential futility screen: scan a dev set in stratified batches and stop early to reject.
 
-Pre-registered rule (docs/superpowers/specs/2026-10-29-recall-improvement-program.md,
-"Sequential futility screen"; keep in sync, do not tune here). After each batch, treatment is
+Pre-registered rule (do not tune here). After each batch, treatment is
 paired with same-day control on every unit judged so far (``n`` of the ``N`` units of the units
 file). ``tp``/``fp`` are a unit's TP/FP indicators, averaged over the runs on that side that hold
 it; a unit that is ERROR in any run on either side is left out and counted apart.

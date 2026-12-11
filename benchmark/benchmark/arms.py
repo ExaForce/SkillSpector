@@ -1,7 +1,6 @@
 """Same-day arm comparison with the spec's pre-registered dev verdicts.
 
-Verdict rules are copied from "Decision rules" in
-docs/superpowers/specs/2026-10-29-recall-improvement-program.md; keep them in sync.
+Verdict rules are the recall program's pre-registered decision rules.
 Do not tune them here.
 """
 

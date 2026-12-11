@@ -155,8 +155,7 @@ CTE at the top to target a different run or span all of them.
 
 `uv run screen` rejects a failing dev-arm candidate early. It splits a units file into stratified batches of about 150
 units (no unit repeats; seed 29), scans one batch at a time with the `benchmark` command as a subprocess, pairs
-treatment with same-day control on every unit judged so far, and applies the pre-registered futility boundary from the
-spec (`docs/superpowers/specs/2026-10-29-recall-improvement-program.md`, "Sequential futility screen"). It stops only to
+treatment with same-day control on every unit judged so far, and applies the pre-registered futility boundary. It stops only to
 reject; it never accepts. A candidate that passes goes on to the standard dev verdict with `arms`.
 
 The recall-kind rule (v2) projects the final dev verdict from the units judged so far. Per judged unit it takes
@@ -171,7 +170,7 @@ for recall screens. The `--kind fp` rule is unchanged: `D + z·SE < 0` on `d = 2
 
 ```bash
 uv run screen /path/to/MalSkillBench/Dataset --db results/recall.duckdb \
-  --units-file results/evalsets/p4-dev.txt --ref-run <baseline run> --label p4-B \
+  --units-file <units file> --ref-run <baseline run> --label p4-B \
   --control-runs <c1>,<c2> --treatment-env SKILLSPECTOR_EXA_NECESSITY=on
 ```
 
