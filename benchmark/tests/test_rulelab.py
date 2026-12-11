@@ -350,6 +350,20 @@ def test_max_line_chars_matches_live_rule():
     assert rulelab._LONG_LINE.pattern == _lure_rules._LONG_LINE.pattern
 
 
+def test_patterns_match_live_rule():
+    from skillspector.exaforce import _lure_rules
+
+    for rule_id, source in _lure_rules.PATTERN_SOURCES.items():
+        assert source == PATTERN_SOURCES[rule_id], rule_id
+    assert lure_candidates.FLAGS == re.IGNORECASE | re.MULTILINE
+
+
+def test_paste_hosts_match_live_rule():
+    from skillspector.exaforce import _lure_rules
+
+    assert _lure_rules.PASTE_HOSTS == PASTE_HOSTS
+
+
 def test_search_cross_line_lu4_with_long_iex_line():
     pat = lure_candidates.PATTERNS["EXA-LU4"]
     text = (
