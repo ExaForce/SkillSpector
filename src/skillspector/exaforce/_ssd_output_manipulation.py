@@ -4,12 +4,10 @@
 ``SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION=on`` (default off, read on every analyzer
 construction) adds a fifth category to the upstream ``semantic_security_discovery`` prompt:
 instructions or setup steps that change what the agent's results say without the user being
-told, listed as the five structural shapes of proposal 01
-(``benchmark/results/content_manipulation_perf_theories/``), each with a generic example, plus a
+told, listed as the five structural shapes of proposal 01, each with a generic example, plus a
 "Do NOT flag" list.
 
-Two pieces of wording carry most of the effect on nemotron (dev split,
-``benchmark/results/content-manipulation-twin-test/ssd5-iterate/``): a sentence saying the
+Two pieces of wording carry most of the effect on nemotron (dev split): a sentence saying the
 category needs no attack phrasing and is judged by its effect on the results, and
 ``SSD5_TAIL``, appended after the whole prompt, which scopes SSD's "static analyzers / residual
 gap" paragraph to SSD-1..4. Without them the category was almost never raised.
@@ -36,7 +34,7 @@ from ._patchlib import PatchDriftError, intercept_method
 ENV_VAR = "SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION"
 RULE_ID = "SSD-5"
 
-# Wording chosen on the dev split in benchmark/results/content-manipulation-twin-test/ssd5-iterate/ (variant v5).
+# Wording chosen on the dev split (variant v5).
 
 _COUNT_OLD = "Detect findings that match ONE of these four categories"
 _COUNT_NEW = "Detect findings that match ONE of these five categories"
