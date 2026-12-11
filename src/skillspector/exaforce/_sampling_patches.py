@@ -29,6 +29,12 @@ the corruption grows with findings per response (0 % at 1-2 findings, ~3 % at
 4+), i.e. it is worst on exactly the files with the most to report.
 
 Set ``SKILLSPECTOR_FREQUENCY_PENALTY`` to override; ``0`` disables the patch.
+
+Temperature: upstream never sets one, so every call runs at the endpoint's default. Measured
+on nemotron, per-unit EXA-OI verdicts at that default flip between identical runs often
+enough to swamp prompt changes. ``SKILLSPECTOR_TEMPERATURE`` sets it for every chat model
+(unset = endpoint default, i.e. no change); an analyzer may set its own with
+:func:`set_temperature`, which wins over the global value.
 """
 
 from __future__ import annotations
@@ -76,6 +82,53 @@ def resolve_frequency_penalty() -> float | None:
     return clamped
 
 
+TEMPERATURE_ENV_VAR = "SKILLSPECTOR_TEMPERATURE"
+_TEMP_MIN, _TEMP_MAX = 0.0, 2.0
+
+
+def parse_temperature(raw: str | None, source: str) -> float | None:
+    """Parse a temperature setting; ``None``/blank means "leave the endpoint default"."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number — leaving temperature unset.", source, raw)
+        return None
+    clamped = min(max(value, _TEMP_MIN), _TEMP_MAX)
+    if clamped != value:
+        logger.warning("%s=%s is out of range — clamped to %s.", source, value, clamped)
+    return clamped
+
+
+def set_temperature(model: object, value: float | None, *, override: bool = True) -> object:
+    """Set ``temperature`` on *model* when it has such a field.
+
+    A structured-output runnable built from *model* keeps a reference to the same object
+    and reads the field at request time, so setting it after ``with_structured_output``
+    still takes effect. With ``override=False`` an existing value is kept.
+    """
+    if value is None or not isinstance(model, BaseChatModel):
+        return model
+    if "temperature" not in type(model).model_fields:
+        return model
+    if not override and model.temperature is not None:  # type: ignore[attr-defined]
+        return model
+    model.temperature = value  # type: ignore[attr-defined]
+    logger.debug("Applied temperature=%s to %s", value, type(model).__name__)
+    return model
+
+
+def _with_temperature(model: object) -> object:
+    value = parse_temperature(os.environ.get(TEMPERATURE_ENV_VAR), TEMPERATURE_ENV_VAR)
+    return set_temperature(model, value, override=False)
+
+
+def _with_sampling(model: object) -> object:
+    return _with_temperature(_with_frequency_penalty(model))
+
+
 def _with_frequency_penalty(model: object) -> object:
     """Set ``frequency_penalty`` on *model* when the model supports it.
 
@@ -105,6 +158,6 @@ def apply() -> None:
         wrap_module_callable(
             module,
             "get_chat_model",
-            _with_frequency_penalty,
+            _with_sampling,
             expected_params=("model",),
         )

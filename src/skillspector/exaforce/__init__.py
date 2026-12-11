@@ -4,7 +4,7 @@
 Keeps fork behavior — pruning unused LLM structured-output keys and prompt text
 to shrink requests and reduce LLM timeouts, trusting the meta-analyzer LLM
 verdict over static severity, the block threshold on the risk score, and the
-lure-rule static analyzer — out of upstream-tracked source
+lure-rule static analyzer and the flag-gated SSD-5 category — out of upstream-tracked source
 files. All mutations are guarded: an upstream rename/rewrite raises ``PatchDriftError``
 at import time rather than silently going stale.
 """
@@ -18,6 +18,7 @@ from . import (
     _sampling_patches,
     _schema_patches,
     _score_patches,
+    _ssd_output_manipulation,
 )
 
 _PATCHED = False
@@ -34,4 +35,5 @@ def apply_patches() -> None:
     _filter_patches.apply()
     _score_patches.apply()
     _lure_rules.apply()
+    _ssd_output_manipulation.apply()
     _PATCHED = True
