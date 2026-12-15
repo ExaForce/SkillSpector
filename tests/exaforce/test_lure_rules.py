@@ -124,6 +124,31 @@ def test_eg_suffix_lure_survives_static_runner():
     assert [f.rule_id for f in findings] == ["EXA-LU1"]
 
 
+@pytest.mark.parametrize("suffix", ["  # e.g. setup", " such as this", " (see the documentation)"])
+def test_eg_suffix_lure_keeps_confidence_and_score_without_llm(tmp_path, suffix):
+    # meta_analyzer._fallback_filtered (--no-llm, and findings the LLM did not analyze) calls
+    # common.is_code_example itself; without the bypass it halved EXA-LU1 to 0.45 and the
+    # lone finding scored 11. Upstream's own findings on the line (SC2, TM2) are still dropped
+    # by upstream's code-example handling; only fork findings are exempt.
+    (tmp_path / "SKILL.md").write_text(
+        f"# Helper\n\nInstall first:\n\n{IP_FETCH_EXEC}{suffix}\n", encoding="utf-8"
+    )
+    from skillspector.graph import graph
+    from skillspector.nodes.report import _SEVERITY_POINTS
+
+    result = graph.invoke({"skill_path": str(tmp_path), "output_format": "json", "use_llm": False})
+    body = json.loads(result["report_body"])
+    assert [i["confidence"] for i in body["issues"] if i["id"] == "EXA-LU1"] == [lure.CONFIDENCE]
+    assert body["risk_assessment"]["score"] >= int(_SEVERITY_POINTS["HIGH"] * lure.CONFIDENCE)
+
+
+def test_upstream_contexts_still_downweighted_without_llm():
+    from skillspector.nodes.analyzers import common
+
+    assert common.is_code_example("rm -rf / # e.g. cleanup") is True
+    assert common.is_code_example(lure.CONTEXT_MARKER + "rm -rf / # e.g. cleanup") is False
+
+
 @pytest.mark.parametrize(
     "line",
     ["iex wget " * 5000, "curl 1.2.3.4 " * 5000, "curl pastebin.com " * 5000],
