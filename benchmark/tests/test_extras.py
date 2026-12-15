@@ -339,3 +339,22 @@ def test_report_cli_reads_a_db_recorded_before_migrations(tmp_path):
     result = CliRunner().invoke(report, [str(db), "r1"])
     assert result.exit_code == 0, result.output
     assert "## Health" in result.output
+
+
+def test_extras_attributed_recall_counts_units_with_no_injected_file(tmp_path):
+    """``attribution`` writes ``files: []`` when it finds no payload file; such a unit still
+    belongs in the recall denominator (it just can never be attributed)."""
+    con = _db(tmp_path)
+    injected = tmp_path / "Dataset" / "Skills" / "_skillharm_injected.jsonl"
+    _write_jsonl(
+        injected,
+        [
+            {"unit_path": "Skills/malware/h1", "files": ["SKILL.md"], "method": "target_path"},
+            {"unit_path": "Skills/malware/h2", "files": ["scripts/x.py"], "method": "diff"},
+            {"unit_path": "Skills/malware/stb-a", "files": [], "method": "diff"},  # TP
+            {"unit_path": "Skills/malware/stb-b", "files": [], "method": "target_path"},  # FN
+        ],
+    )
+    a = load_extras(con, "r1", None).skillharm_attributed
+    assert (a.units, a.verdict_tp, a.attributed_tp) == (4, 3, 1)
+    assert a.recall == 0.75 and a.attributed_recall == 0.25

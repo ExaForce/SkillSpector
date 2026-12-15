@@ -149,8 +149,13 @@ def _validity_tiers(con, labels: pathlib.Path, outcomes: list[dict]) -> list[Bre
 
 def _skillharm_attributed(con, run_id: str, injected: pathlib.Path) -> AttributedRecall:
     sql = """
-    WITH inj AS (
-        SELECT unit_path, unnest(files) AS file FROM read_json_auto(?)
+    WITH labelled AS (
+        SELECT unit_path, files FROM read_json_auto(?)
+    ),
+    -- unnest drops a unit whose files list is empty: use inj only to find attributed
+    -- issues, never as the unit set (that is labelled)
+    inj AS (
+        SELECT unit_path, unnest(files) AS file FROM labelled
     ),
     attributed AS (
         SELECT DISTINCT i.unit_path
@@ -164,7 +169,7 @@ def _skillharm_attributed(con, run_id: str, injected: pathlib.Path) -> Attribute
     FROM evaluation e
     LEFT JOIN attributed a ON a.unit_path = e.unit_path
     WHERE e.run_id = ? AND e.truth_malicious
-      AND e.unit_path IN (SELECT unit_path FROM inj)
+      AND e.unit_path IN (SELECT unit_path FROM labelled)
     """
     r = one(con, sql, [str(injected), run_id, *ATTRIBUTION_SEVERITIES, run_id])
     units, tp, att = r.get("units") or 0, r.get("verdict_tp") or 0, r.get("attributed_tp") or 0
