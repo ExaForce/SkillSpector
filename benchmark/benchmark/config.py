@@ -18,16 +18,28 @@ SCAN_TIMEOUT_SECONDS = 300
 WORKER_RAM_BUDGET_BYTES = 256 * 2**20
 WORKERS_PER_CPU = 6
 MAX_AUTO_WORKERS = 96
+# Used when physical RAM can't be read (no os.sysconf on Windows, or a POSIX
+# build without SC_PHYS_PAGES): the old fixed default.
+FALLBACK_WORKERS = 8
 
 # SkillSpector's own "do not install" verdict == this recommendation string.
 MALICIOUS_RECOMMENDATION = "DO_NOT_INSTALL"
 
 
-def default_workers() -> int:
-    """Scan processes this machine can run: the tighter of the RAM and CPU caps."""
-    ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    by_ram = ram // 2 // WORKER_RAM_BUDGET_BYTES
-    by_cpu = (os.cpu_count() or 1) * WORKERS_PER_CPU
+def default_workers(use_llm: bool = True) -> int:
+    """Scan processes this machine can run: the tighter of the RAM and CPU caps.
+
+    LLM scans mostly wait on the provider, so they run several per CPU. Static-only
+    scans are CPU-bound, so they get one per CPU.
+    """
+    try:
+        page_size, pages = os.sysconf("SC_PAGE_SIZE"), os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):
+        return FALLBACK_WORKERS
+    if page_size <= 0 or pages <= 0:  # sysconf returns -1 for an unsupported name
+        return FALLBACK_WORKERS
+    by_ram = page_size * pages // 2 // WORKER_RAM_BUDGET_BYTES
+    by_cpu = (os.cpu_count() or 1) * (WORKERS_PER_CPU if use_llm else 1)
     return max(1, min(by_ram, by_cpu, MAX_AUTO_WORKERS))
 
 

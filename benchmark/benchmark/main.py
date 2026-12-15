@@ -99,7 +99,8 @@ from .utils import quiet_logging
     type=click.IntRange(min=1),
     default=None,
     help="concurrent scan processes (default: sized from this machine's RAM and CPUs, "
-    "capped at 96). Lower it if the summary reports scans that lost LLM calls.",
+    "capped at 96; 1 per CPU with --no-llm). Lower it if the summary's lost-LLM-call "
+    "rate is well above the usual ~1-2%.",
 )
 @click.option(
     "--max-tasks-per-child",
@@ -199,7 +200,7 @@ def _run_benchmark(args: SimpleNamespace) -> int:
         return 2
 
     if args.workers is None:
-        args.workers = default_workers()
+        args.workers = default_workers(use_llm=not args.no_llm)
 
     gen_id = uuid.uuid4().hex[:12]
     out_path = pathlib.Path(args.output or f"benchmark_{gen_id}.duckdb").resolve()

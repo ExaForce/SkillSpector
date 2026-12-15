@@ -351,14 +351,22 @@ def print_summary(con, run_id: str) -> None:
     total = tp + fp + tn + fn
     if total:
         print(f"  accuracy  = {(tp + tn) / total:.3f}  (over {total} scored units)")
-    partial = con.execute(
-        "SELECT count(*) FROM classifications WHERE run_id = ? "
-        "AND llm_calls_succeeded < llm_calls_attempted",
+    # Errored/timed-out scans carry no call counts (NULL), so they're reported
+    # separately: under heavy throttling that's where the lost calls go.
+    partial, counted, calls, lost, errored = con.execute(
+        "SELECT count(*) FILTER (WHERE llm_calls_succeeded < llm_calls_attempted), "
+        "count(llm_calls_attempted), "
+        "coalesce(sum(llm_calls_attempted), 0), "
+        "coalesce(sum(llm_calls_attempted - llm_calls_succeeded), 0), "
+        "count(*) FILTER (WHERE status = 'Error') "
+        "FROM classifications WHERE run_id = ?",
         [run_id],
-    ).fetchone()[0]
+    ).fetchone()
     if partial:
+        uncounted = f"; {errored} errored/timed-out scans not counted" if errored else ""
         print(
-            f"  {partial} scan(s) lost some LLM calls (llm_calls_succeeded < "
-            "llm_calls_attempted); a jump here vs. the base run suggests throttling -- "
-            "lower --workers"
+            f"  lost LLM calls: {lost}/{calls} calls ({lost / calls:.1%}) in "
+            f"{partial}/{counted} scans ({partial / counted:.1%}){uncounted}\n"
+            "    ~1-2% of calls is normal at 96 workers; well above that (or many "
+            "timeouts) suggests throttling -- lower --workers"
         )
