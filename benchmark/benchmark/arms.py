@@ -2,6 +2,12 @@
 
 Verdict rules are the recall program's pre-registered decision rules.
 Do not tune them here.
+
+Amendment 2026-12-15 (PR #21 review, after the program's last arm): the fp kind also
+requires every treatment replicate to pass ``health``, as the recall kind always did.
+Dropped LLM calls remove LLM findings, so a degraded treatment shows the FP drop the fp
+kind rewards. An unhealthy control is a warning in both kinds, not a verdict condition:
+the protocol replaces it once and then uses it.
 """
 
 from __future__ import annotations
@@ -162,6 +168,23 @@ def _provenance(con, control: list[Replicate], treatment: list[Replicate]) -> li
     return out
 
 
+def _health_failures(con, reps: list[Replicate], arm: str) -> list[str]:
+    """One message per replicate of ``arm`` that fails health; a union replicate stands in
+    for one full run, so it is judged pooled, as one."""
+    out = []
+    for rep in reps:
+        members = _members(rep)
+        problems = check_health_pooled(con, members)
+        if problems:
+            who = (
+                f"{arm} run {members[0]}"
+                if len(members) == 1
+                else f"{arm} replicate {_label(rep)} (pooled over {', '.join(members)})"
+            )
+            out.append(f"{who} failed health: {'; '.join(problems)}")
+    return out
+
+
 def _date_warnings(prov: list[RunProvenance]) -> list[str]:
     dates = sorted({p.started for p in prov if p.started})
     if len(dates) <= 1:
@@ -230,17 +253,6 @@ def compare_arms(
                 f"dFP {d_fp:+.1f} > max(N_FP={n_fp}, dTP/8={d_tp / RECALL_FP_PER_TP:.2f})"
                 f" = {allowed:.2f}: FP cost exceeds 8:1 extra TPs per extra FP"
             )
-        for rep in treatment:
-            # a union replicate stands in for one full run, so it is judged pooled, as one
-            members = _members(rep)
-            problems = check_health_pooled(con, members)
-            if problems:
-                who = (
-                    f"treatment run {members[0]}"
-                    if len(members) == 1
-                    else f"treatment replicate {_label(rep)} (pooled over {', '.join(members)})"
-                )
-                fail(f"{who} failed health: {'; '.join(problems)}")
         if att[0] is None or att[1] is None:
             reasons.append("attributed recall n/a (labels missing); not a recall-kind condition")
     else:
@@ -252,6 +264,8 @@ def compare_arms(
             fail("attributed recall is unavailable (SkillHarm labels missing); cannot confirm")
         elif att[1] < att[0]:
             fail(f"attributed recall dropped: {att[0]:.4f} -> {att[1]:.4f}")
+    for msg in _health_failures(con, treatment, "treatment"):
+        fail(msg)
 
     prov = _provenance(con, control, treatment)
     return ArmsResult(
@@ -269,7 +283,7 @@ def compare_arms(
         reasons=reasons,
         replicates=(len(control), len(treatment)),
         provenance=prov,
-        warnings=_date_warnings(prov),
+        warnings=_health_failures(con, control, "control") + _date_warnings(prov),
     )
 
 

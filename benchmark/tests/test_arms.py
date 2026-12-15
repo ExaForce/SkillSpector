@@ -374,3 +374,56 @@ def test_arms_reads_a_db_recorded_before_migrations():
     assert r.verdict == "PROMISING", r.reasons
     assert all(p.git_sha is None and p.exa_env is None for p in r.provenance)
     assert render_markdown(r).count("unrecorded") >= 4
+
+
+def _drop_llm_calls(con, run_id, every=2):
+    """Every ``every``-th scan of ``run_id`` dropped an LLM call."""
+    con.execute(
+        "UPDATE classifications SET llm_calls_attempted = 3, llm_calls_succeeded ="
+        " CASE WHEN hash(unit_path) % ? = 0 THEN 2 ELSE 3 END WHERE run_id = ?",
+        [every, run_id],
+    )
+
+
+def test_arms_fp_kind_rejects_unhealthy_treatment(tmp_path):
+    """Dropped LLM calls remove LLM findings, which lowers FP: exactly what fp kind rewards
+    (protocol amendment 2026-12-15, PR #21 review)."""
+    ds = _labels(tmp_path)
+    con = _fresh_db()
+    for rid, tp, fp in (("c1", 100, 10), ("c2", 100, 10), ("t1", 99, 5)):
+        _run(con, rid, tp, fp, dataset=ds)
+        _attribute(con, rid, 90)
+    assert compare_arms(con, ["c1", "c2"], ["t1"], kind="fp").verdict == "PROMISING"
+    _drop_llm_calls(con, "t1")
+    problems = check_health(con, "t1")
+    assert problems
+    r = compare_arms(con, ["c1", "c2"], ["t1"], kind="fp")
+    assert r.verdict == "REJECT"
+    assert f"treatment run t1 failed health: {'; '.join(problems)}" in r.reasons
+
+
+@pytest.mark.parametrize("kind", ["recall", "fp"])
+def test_arms_warns_on_unhealthy_control_without_rejecting(tmp_path, kind):
+    """Rule 6 replaces an unhealthy control once, then uses it: a warning, not a verdict
+    condition, so the reader knows the floors and baseline rest on a degraded run."""
+    ds = _labels(tmp_path)
+    con = _fresh_db()
+    runs = (
+        (("c1", 100, 5), ("c2", 102, 5), ("t1", 112, 5), ("t2", 114, 5))
+        if kind == "recall"
+        else (("c1", 100, 10), ("c2", 100, 10), ("t1", 99, 5))
+    )
+    for rid, tp, fp in runs:
+        _run(con, rid, tp, fp, dataset=ds)
+        _attribute(con, rid, 90)
+    treatment = [rid for rid, _, _ in runs if rid.startswith("t")]
+    _drop_llm_calls(con, "c2")
+    problems = check_health(con, "c2")
+    assert problems
+    r = compare_arms(con, ["c1", "c2"], treatment, kind=kind)
+    assert r.verdict == "PROMISING", r.reasons
+    assert not [x for x in r.reasons if "health" in x]
+    assert [w for w in r.warnings if "health" in w] == [
+        f"control run c2 failed health: {'; '.join(problems)}"
+    ]
+    assert "WARNING: control run c2 failed health" in render_markdown(r)

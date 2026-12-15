@@ -230,6 +230,9 @@ Notes:
   the LLM checks applied if any member used the LLM. Two ERROR units in one 150-unit batch fail only if the union as a
   whole exceeds 1%. ERROR units can be re-scanned with `uv run benchmark … --units-file <batch file> --run-id <batch
   run>`. Dropped-call scans cannot be repaired that way.
+- In both kinds, `arms` rejects when a treatment replicate fails health. The fp kind gained this check on 2026-12-15,
+  after the program's last arm: dropped LLM calls lower FP, which is the result the fp kind rewards. A control
+  replicate that fails health prints a `WARNING` but is still used, per the protocol's replace-once rule.
 
 If a screen dies (SSO expiry, a third stall, a DB lock conflict, a closed terminal), there is no automatic resume. The
 manifest holds each batch's run ids (the failing scan's id is recorded with `"incomplete": "<arm>"` when its log named
