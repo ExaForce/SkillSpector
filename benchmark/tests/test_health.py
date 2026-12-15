@@ -136,3 +136,30 @@ def test_pooled_health_pools_dropped_semantic_median_and_use_llm():
     _add_run(con, run_id="a", n=15, run_time=1.0)
     _add_run(con, run_id="b", n=10, first=15, run_time=10.0)
     assert any("median run_time 1.00s" in p for p in check_health_pooled(con, ["a", "b"]))
+
+
+def test_health_reads_a_db_recorded_before_llm_call_counts(tmp_path):
+    """A DB never reopened for writing lacks the migrated columns; read-only tools must
+    still judge it, counting no dropped calls (unknown) as a migrated DB's NULLs would."""
+    from click.testing import CliRunner
+    from test_db import _pre_migration_db
+
+    from benchmark.health import main
+
+    path = tmp_path / "old.duckdb"
+    con = _pre_migration_db(path)
+    con.execute("INSERT INTO runs (run_id, use_llm) VALUES ('r', TRUE)")
+    for i in range(5):
+        con.execute(
+            "INSERT INTO classifications (run_id, unit_path, status, run_time)"
+            " VALUES ('r', ?, 'Done', 10.0)",
+            [f"u{i}"],
+        )
+    con.execute(
+        "INSERT INTO issues (run_id, unit_path, issue_index, rule_id) VALUES ('r', 'u0', 0, 'SSD-1')"
+    )
+    con.close()
+
+    result = CliRunner().invoke(main, [str(path), "r"])
+    assert result.exit_code == 0, result.output
+    assert "run r healthy" in result.output

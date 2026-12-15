@@ -788,3 +788,15 @@ def test_fp_kind_ignores_noise_floors(bench):
     r = bench.invoke("--simulate", "--kind", "fp", "--control-runs", "C", "--treatment-runs", "T")
     assert r.exit_code == 0, r.output
     assert "N_TP" not in r.output and "| D | SE |" in r.output
+
+
+def test_provenance_warnings_read_a_db_recorded_before_migrations():
+    from test_db import _pre_migration_db
+
+    from benchmark.screen import provenance_warnings
+
+    con = _pre_migration_db()
+    con.execute("INSERT INTO runs (run_id, started_at) VALUES ('c', '2026-11-01 09:00:00')")
+    con.execute("INSERT INTO runs (run_id, started_at) VALUES ('t', '2026-11-02 09:00:00')")
+    warnings = provenance_warnings(con, ["c"], ["t"])
+    assert len(warnings) == 1 and "2026-11-01" in warnings[0]

@@ -124,6 +124,23 @@ _MIGRATIONS = (
     "ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_json TEXT",
 )
 
+
+def column_or_null(con, table: str, column: str) -> str:
+    """``column`` if ``table`` has it, else the SQL literal ``NULL``, for a SELECT list.
+
+    Only ``open_db`` (the write path) applies ``_MIGRATIONS``. A tool that opens a DB
+    read-only reads one written before a migrated column existed as it is, and gets the NULL
+    that a migrated DB would hold for those rows.
+    """
+    (n,) = con.execute(
+        "SELECT count(*) FROM duckdb_columns()"
+        " WHERE database_name = current_database() AND schema_name = current_schema()"
+        " AND table_name = ? AND column_name = ?",
+        [table, column],
+    ).fetchone()
+    return column if n else "NULL"
+
+
 _SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
 

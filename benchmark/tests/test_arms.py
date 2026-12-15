@@ -362,3 +362,15 @@ def test_noise_floors_formula():
     assert noise_floors([100], [5]) == (3, 2)
     assert noise_floors([100, 102], [5, 6]) == (3, 2)
     assert noise_floors([100, 110, 105], [5, 20]) == (10, 15)
+
+
+def test_arms_reads_a_db_recorded_before_migrations():
+    from test_db import _pre_migration_db
+
+    con = _pre_migration_db()
+    for rid, tp in (("c1", 100), ("c2", 102), ("t1", 112), ("t2", 114)):
+        _run(con, rid, tp, 5)
+    r = compare_arms(con, ["c1", "c2"], ["t1", "t2"])
+    assert r.verdict == "PROMISING", r.reasons
+    assert all(p.git_sha is None and p.exa_env is None for p in r.provenance)
+    assert render_markdown(r).count("unrecorded") >= 4

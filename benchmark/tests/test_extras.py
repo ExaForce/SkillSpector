@@ -323,3 +323,19 @@ def test_comparison_splits_table_has_precision(tmp_path):
     assert "| holdout | 6 | 6 | 2 | 3 | 2 | 2 | 1 | 1 | 1 | 0 |" in holdout
     assert any("0.667" in line and "1.000" in line for line in holdout)
     assert any("0.500" in line and "0.600" in line for line in holdout)
+
+
+def test_report_cli_reads_a_db_recorded_before_migrations(tmp_path):
+    """``report`` opens read-only, so it never migrates: it must not need the new columns."""
+    from click.testing import CliRunner
+    from test_db import _pre_migration_db
+
+    from benchmark.main import report
+
+    db = tmp_path / "old.duckdb"
+    con = _pre_migration_db(db)
+    _add_run(con, "r1", _labelled_dataset(tmp_path), _UNITS)
+    con.close()
+    result = CliRunner().invoke(report, [str(db), "r1"])
+    assert result.exit_code == 0, result.output
+    assert "## Health" in result.output

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import duckdb
 
@@ -22,6 +23,38 @@ def _fresh_db():
     con.execute(_SCHEMA)
     con.execute(_EVAL_VIEW)
     return con
+
+
+_MIGRATED_COLUMNS = {
+    ("classifications", "llm_calls_attempted"),
+    ("classifications", "llm_calls_succeeded"),
+    ("issues", "tags"),
+    ("runs", "config_json"),
+}
+
+
+def _pre_migration_db(path=None):
+    """A DB with the schema from before ``_MIGRATIONS``: none of its columns exist, as in a
+    results DB written by an older ``benchmark`` and never reopened for writing."""
+    con = duckdb.connect(str(path) if path else ":memory:")
+    con.execute(_SCHEMA)
+    for table, column in _MIGRATED_COLUMNS:
+        con.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    con.execute(_EVAL_VIEW)
+    left = {
+        (t, c)
+        for t, c in con.execute("SELECT table_name, column_name FROM duckdb_columns()").fetchall()
+    }
+    assert not (left & _MIGRATED_COLUMNS)
+    return con
+
+
+def test_pre_migration_db_lacks_every_migrated_column():
+    """Guard: a column added to ``_MIGRATIONS`` must also be dropped by ``_pre_migration_db``."""
+    from benchmark.db import _MIGRATIONS
+
+    pattern = re.compile(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+) ")
+    assert {pattern.match(s).groups() for s in _MIGRATIONS} == _MIGRATED_COLUMNS
 
 
 def _seed_run(con, run_id: str) -> None:

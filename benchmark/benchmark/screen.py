@@ -48,6 +48,7 @@ from statistics import mean, stdev
 import click
 
 from .arms import RECALL_FP_PER_TP, TP_FLOOR, noise_floors, parse_replicates
+from .db import column_or_null
 from .main import read_units_file
 
 BATCH_SIZE = 150
@@ -388,11 +389,13 @@ def uncovered(con, run_ids: list[str], units: list[str]) -> int:
 def provenance_warnings(con, control_ids: list[str], treatment_ids: list[str]) -> list[str]:
     """Warnings when the arms' runs started on different UTC dates or recorded different git shas."""
 
+    config_json = column_or_null(con, "runs", "config_json")
+
     def info(ids: list[str]) -> tuple[set[str], set[str]]:
         dates, shas = set(), set()
         for rid in ids:
             row = con.execute(
-                "SELECT started_at, config_json FROM runs WHERE run_id = ?", [rid]
+                f"SELECT started_at, {config_json} FROM runs WHERE run_id = ?", [rid]
             ).fetchone()
             if row is None:
                 continue

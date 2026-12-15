@@ -14,6 +14,7 @@ from typing import Literal
 
 import click
 
+from .db import column_or_null
 from .health import check_health_pooled
 from .report.extras import load_extras
 
@@ -139,10 +140,11 @@ def _check_runs(con, control: list[Replicate], treatment: list[Replicate]) -> No
 
 def _provenance(con, control: list[Replicate], treatment: list[Replicate]) -> list[RunProvenance]:
     out = []
+    config_json = column_or_null(con, "runs", "config_json")
     for arm, reps in (("control", control), ("treatment", treatment)):
         for r in (m for rep in reps for m in _members(rep)):
             cfg_json, started = con.execute(
-                "SELECT config_json, started_at FROM runs WHERE run_id = ?", [r]
+                f"SELECT {config_json}, started_at FROM runs WHERE run_id = ?", [r]
             ).fetchone()
             cfg = json.loads(cfg_json) if cfg_json else {}
             env = cfg.get("env")

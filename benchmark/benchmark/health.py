@@ -4,6 +4,8 @@ import sys
 
 import click
 
+from .db import column_or_null
+
 MAX_DROPPED_FRACTION = 0.10
 MAX_ERROR_FRACTION = 0.01
 MIN_MEDIAN_RUN_TIME = 3.0
@@ -33,9 +35,11 @@ def check_health_pooled(con, run_ids: list[str]) -> list[str]:
             raise KeyError(r)
     use_llm = any(bool(use[r]) for r in run_ids)
 
+    attempted = column_or_null(con, "classifications", "llm_calls_attempted")
+    succeeded = column_or_null(con, "classifications", "llm_calls_succeeded")
     total, dropped, run_times_n, median = con.execute(
         "SELECT count(*),"
-        " count(*) FILTER (WHERE llm_calls_succeeded < llm_calls_attempted),"
+        f" count(*) FILTER (WHERE {succeeded} < {attempted}),"
         " count(run_time), median(run_time)"
         f" FROM classifications WHERE run_id IN ({marks})",
         run_ids,
