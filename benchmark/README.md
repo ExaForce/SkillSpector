@@ -187,6 +187,9 @@ Options:
   with `--run-id`, at most twice; then the screen stops with an error naming the run.
 - `--auth-wait-seconds` (0): passed through to the scans. At 0 an SSO expiry aborts the scan (and so the screen)
   instead of waiting for a re-login.
+- `--categories` (unset: `benchmark`'s default `skill,code`): passed through to the scans. After each scan the screen
+  checks that the run holds every unit of the batch, and stops with an error if `benchmark` left any out (outside
+  `--categories`, or not under the dataset path); otherwise every projection would use the units file's full N.
 - Reused control runs that also hold units outside the units file are warned about: the screen proceeds, but `arms`
   will refuse the printed line because the control and treatment unit sets differ.
 - `--out-dir` (default `results/screens`): the screen writes to `<out-dir>/<label-slug>/`.

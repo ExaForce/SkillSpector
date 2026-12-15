@@ -650,6 +650,11 @@ def _finish(stopped: Look | RecallLook | None, batches: list[list[str]], n_total
 @click.option("--min-batches", type=click.IntRange(min=1), default=MIN_BATCHES, show_default=True)
 @click.option("--stall-seconds", type=click.FloatRange(min=1), default=1200, show_default=True)
 @click.option("--auth-wait-seconds", type=float, default=0, show_default=True)
+@click.option(
+    "--categories",
+    help="passed to every scan's benchmark --categories (default: benchmark's own); a unit"
+    " of the units file outside them stops the screen",
+)
 @click.option("--out-dir", type=click.Path(file_okay=False), default="results/screens")
 @click.option(
     "--simulate", "simulate_mode", is_flag=True, help="judge existing full runs; scan nothing"
@@ -671,6 +676,7 @@ def main(
     min_batches,
     stall_seconds,
     auth_wait_seconds,
+    categories,
     out_dir,
     simulate_mode,
     treatment_runs,
@@ -764,6 +770,7 @@ def main(
             noise_source=noise_source,
             stall_seconds=stall_seconds,
             auth_wait_seconds=auth_wait_seconds,
+            categories=categories,
             screen_dir=pathlib.Path(out_dir) / _slug(label),
             settings={
                 "units_file": str(pathlib.Path(units_file).resolve()),
@@ -792,6 +799,7 @@ def _run_screen(
     noise_source: str | None,
     stall_seconds: float,
     auth_wait_seconds: float,
+    categories: str | None,
     screen_dir: pathlib.Path,
     settings: dict,
 ) -> None:
@@ -804,6 +812,7 @@ def _run_screen(
         "kind": kind,
         "dataset": dataset,
         "db": db,
+        "categories": categories,
         **settings,
         "n_total": n_total,
         "z": z,
@@ -844,12 +853,13 @@ def _run_screen(
             f"{auth_wait_seconds:g}",
             "--description",
             f"{label} {arm} b{k}",
+            *(["--categories", categories] if categories else []),
         ]
         log = screen_dir / f"b{k:02d}-{arm}.log"
         click.echo(f"batch {k}/{len(batches)}: scanning {arm} (log {log})")
         full_env = {**os.environ, **env[arm], "PYTHONUNBUFFERED": "1"}
         try:
-            return run_scan(cmd, full_env, log, stall_seconds)
+            rid = run_scan(cmd, full_env, log, stall_seconds)
         except ScanFailed as e:
             if e.run_id:  # keep the id so the scan can be finished by hand (--run-id)
                 entry = manifest["batches"][k - 1]
@@ -860,6 +870,21 @@ def _run_screen(
                 entry["incomplete"] = arm
                 save()
             raise
+        # benchmark leaves out units outside --categories or missing from the dataset with
+        # only a log line; judged without them, every projection would still use n_total
+        batch = manifest["batches"][k - 1]["units"]
+        con = _open(db)
+        try:
+            missing = uncovered(con, [rid], batch)
+        finally:
+            con.close()
+        if missing:
+            raise SystemExit(
+                f"{arm} scan {rid} of batch {k} holds {len(batch) - missing} of {len(batch)}"
+                f" units: {missing} were not scanned (outside --categories, or not under"
+                f" {dataset}); see {log}"
+            )
+        return rid
 
     batch_controls: list[str] = []
     treatments: list[str] = []

@@ -82,6 +82,7 @@ FAKE_BENCHMARK = textwrap.dedent(
     p.add_argument("--auth-wait-seconds")
     p.add_argument("--description")
     p.add_argument("--run-id")
+    p.add_argument("--categories")
     a = p.parse_args()
     plan = json.loads(pathlib.Path(os.environ["FAKE_BENCH_PLAN"]).read_text())
     record = pathlib.Path(plan["record"])
@@ -112,7 +113,9 @@ FAKE_BENCHMARK = textwrap.dedent(
 
     print("heartbeat: imported", flush=True)
 
+    # "skip": units the real command would select out silently (--categories, not found)
     units = [x.strip() for x in open(a.units_file) if x.strip()]
+    units = [u for u in units if u not in plan.get("skip", [])]
     con = duckdb.connect(a.o)
     print("heartbeat: connected", flush=True)
     if not con.execute("SELECT 1 FROM runs WHERE run_id = ?", [rid]).fetchone():
@@ -164,13 +167,14 @@ class Bench:
             monkeypatch.delenv(k)
         self.plan(CONTROL, POSITIVE)
 
-    def plan(self, control, treatment, stall=0, fail=None):
+    def plan(self, control, treatment, stall=0, fail=None, skip=()):
         self.plan_path.write_text(
             json.dumps(
                 {
                     "record": str(self.record),
                     "stall": stall,
                     "fail": fail,
+                    "skip": list(skip),
                     "outcomes": {"control": control, "treatment": treatment},
                 }
             )
@@ -800,3 +804,32 @@ def test_provenance_warnings_read_a_db_recorded_before_migrations():
     con.execute("INSERT INTO runs (run_id, started_at) VALUES ('t', '2026-11-02 09:00:00')")
     warnings = provenance_warnings(con, ["c"], ["t"])
     assert len(warnings) == 1 and "2026-11-01" in warnings[0]
+
+
+def test_scan_that_skips_batch_units_stops_the_screen(bench):
+    """``benchmark`` drops units outside --categories or not in the dataset with only a log
+    line; judged over fewer units, every projection would still use the full N."""
+    con = duckdb.connect(str(bench.db), read_only=True)
+    batches = build_batches(UNITS, strata_for(con, "ref", UNITS), batch_size=10)
+    con.close()
+    skipped = batches[0][:2]
+    bench.plan(CONTROL, POSITIVE, skip=skipped)
+    r = bench.invoke()
+    assert r.exit_code != 0, r.output
+    assert "control scan control-b1 of batch 1 holds 8 of 10 units: 2 were not scanned" in r.output
+    assert "SCREEN:" not in r.output
+    assert len(bench.calls()) == 1  # stopped after the first scan, before judging
+    assert bench.manifest()["looks"] == []
+
+
+def test_categories_pass_through_to_scans(bench):
+    r = bench.invoke("--categories", "skill,code,prompt")
+    assert r.exit_code == 0, r.output
+    for c in bench.calls():
+        assert c["argv"][c["argv"].index("--categories") + 1] == "skill,code,prompt"
+    assert bench.manifest()["categories"] == "skill,code,prompt"
+
+    r = bench.invoke(label="default")
+    assert r.exit_code == 0, r.output
+    assert all("--categories" not in c["argv"] for c in bench.calls()[-6:])
+    assert bench.manifest("default")["categories"] is None
