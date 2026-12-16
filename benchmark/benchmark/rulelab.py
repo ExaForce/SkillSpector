@@ -9,7 +9,8 @@ benign/malicious match count over the whole dataset, joined to an existing run's
   every regular file under its ``source_path`` (recursively, symlinks not followed).
 - Like the scanner, a file whose decoded text is longer than ``MAX_FILE_CHARS`` is skipped;
   binary files (holding a NUL byte) are skipped too. Text is decoded as UTF-8, errors ignored.
-- A rule matches a unit iff ``pattern.search(text)`` succeeds on any of its files.
+- A rule matches a unit iff ``pattern.search(text)`` succeeds on any of its files, with ``text``
+  whitespace-normalized as the live lure analyzer does.
 
 Precision bar (plan ``2026-10-29-recall-p5-lure-rules``, "Precision bar amended", user decision
 2026-11-04; keep in sync, do not tune here). Each rule is judged alone; it is ``IMPLEMENT`` iff
@@ -39,6 +40,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import click
+from skillspector.exaforce import _lure_rules
 from skillspector.nodes.analyzers.static_runner import MAX_FILE_CHARS
 from skillspector.nodes.report import _SEVERITY_POINTS
 
@@ -47,16 +49,20 @@ from .models import Unit
 from .replay import clamped_scores_reason
 from .report.query import one, rows
 
-# Mirrors ``skillspector.exaforce._lure_rules`` (a test keeps the constants and the regex
-# sources equal): whitespace runs over 16 chars collapse to one space, the middle of each line
-# over MAX_LINE_CHARS is blanked (length kept) for the whole-text search, and such lines are then
-# searched in overlapping windows (one match per line at most). This guards against regex
-# blow-up on untrusted dataset files without letting padding hide a match.
+# Whitespace runs over 16 chars collapse to one space, as in ``skillspector.exaforce._lure_rules``
+# (a test keeps the two patterns equal). A pattern whose source is one of the live lure rules is
+# then matched whole, however long its lines, exactly as the live analyzer does: those rules are
+# linear in the line length. Any other candidate need not be (EXA-LU2 takes ~50 s on one
+# 200k-char line), so the middle of each line over MAX_LINE_CHARS is blanked (length kept) for
+# the whole-text search, and such lines are then searched in overlapping windows. This bounds
+# the cost on untrusted dataset files; a candidate whose parts sit further apart than
+# WINDOW_OVERLAP on one long line can be missed.
+_WS_RUN = re.compile(r"[^\S\n]{17,}")
+_LIVE_SOURCES = frozenset(_lure_rules.PATTERN_SOURCES.values())
 MAX_LINE_CHARS = 4096
 WINDOW_OVERLAP = 2048
 LONG_LINE_KEEP = 512
 _LONG_LINE = re.compile(rf"[^\n]{{{MAX_LINE_CHARS + 1},}}")
-_WS_RUN = re.compile(r"[^\S\n]{17,}")
 
 
 def _blank_middle(m: re.Match) -> str:
@@ -71,9 +77,10 @@ def _windows(line: str) -> Iterator[str]:
 
 
 def _search(pattern: re.Pattern, text: str) -> tuple[re.Match | None, str]:
-    """``pattern.search`` on normalized text with long lines windowed; returns (match, text)."""
+    """``pattern.search`` on normalized text (long lines windowed unless the pattern is a live
+    lure rule); returns (match, the text it is in)."""
     text = _WS_RUN.sub(" ", text)
-    if not _LONG_LINE.search(text):
+    if pattern.pattern in _LIVE_SOURCES or not _LONG_LINE.search(text):
         return pattern.search(text), text
     short = _LONG_LINE.sub(_blank_middle, text)
     if (m := pattern.search(short)) is not None:
