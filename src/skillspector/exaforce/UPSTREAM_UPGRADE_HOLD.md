@@ -4,8 +4,9 @@
 **2.8.1**. Pulling 2.13.1 was attempted, benchmarked, patched, and
 re-benchmarked; the best result still had **2x the false positives** and
 **45 scan timeouts** against a base that had none, and the patched tree was
-2.7x slower per scan. The pull is parked in a git stash (see the end of this
-file). Nothing from it is on the branch.
+2.7x slower per scan. The pull is parked on branch
+`hold/upstream-2.13.1-attempt-c` (see the end of this file). Nothing from it
+is on `main`.
 
 Everything below is from `benchmark/malskillbench_agentguard_seed.duckdb`
 (4,844 units: 3,913 benign, 931 malicious; model
@@ -122,9 +123,20 @@ The residual 241 new false positives decompose as:
   it; only disabling fence scanning or capping TP4's contribution would.
 - **Lost LLM batches**: 114 of the 376 benign FPs had
   `llm_calls_succeeded < llm_calls_attempted`. A failed meta-analyzer batch
-  keeps every finding fail-closed at full weight (418 scans lost calls at 96
-  workers; see the `llm-failure-amplification` note in the benchmark docs).
-- **Timeouts**: 45 scans hit the 300s cap, all scored wrong.
+  keeps every finding fail-closed at full weight. 418 scans lost calls (2.1 %
+  of calls) at 96 workers. That is about the same rate the 2.8.1 tree shows
+  at 96 workers (median 1.5 %, 10th–90th percentile 1.0–2.2 %, over 154 runs
+  of 20+ units between 2026-10-28 and 2026-11-05 in `recall.duckdb`), and it
+  matches nemotron's ~1–2 % per-call runaway rate (whitespace floods under
+  constrained JSON decoding), which was measured in August at low concurrency.
+  The base run lost 1.2 %. It was seeded from the agentguard scan cache, not run
+  by this harness, so its concurrency is unknown. So most drops are not
+  throttling. 2.13.1 just makes more calls per scan, so more scans lose one.
+  Every harness run on record used 96 workers, so no controlled
+  lower-worker comparison exists.
+- **Timeouts**: 45 scans hit the 300s cap, all scored wrong. The 2.8.1 tree at
+  96 workers times out on 0.06 % of scans (292 of 460,144 over the same 154
+  runs). The timeouts come from 2.13.1's slower scans, not from the worker count.
 
 F1 is slightly up only because the harmonic mean rewards lifting the weaker
 side (recall); on a corpus that is 81 % benign, overall correctness is down.
@@ -139,8 +151,10 @@ Any of these would need its own controlled A/B against `efd838e2e656`
   gives up most of 2.13's recall gain).
 - Capping TP4 to one scored occurrence per skill (attempt B's offline
   estimate: FP 5/20, TP 11/20 on the hard sample).
-- Fewer workers so batches stop being dropped, since dropped batches turn
-  directly into false positives under 2.13's fail-closed design.
+- Fewer dropped batches, since each one turns directly into false positives
+  under 2.13's fail-closed design. Lowering `--workers` alone is unlikely to do
+  it (see the lost-batch rate above); retrying failed batches would. If you try
+  fewer workers anyway, show the drop rate falls in a controlled run first.
 - An upstream change to §2 that lets meta-analysis remove or down-weight
   findings in the public result.
 
@@ -150,9 +164,14 @@ what the fork ships today, and the recall gain does not pay for it.
 ## Where the attempt lives
 
 The 2.13.1 pull plus attempt C (`_filter_patches.py`, `tests/exaforce/`,
-root `conftest.py`, `docs/superpowers/EXPECTED_TEST_FAILURES.md`) is in
-`git stash` on branch `bump-upstream-version`, entry
-"upstream 2.13.1 pull + fork fix attempt C (on hold)". The benchmark runs
-above are in the DuckDB and are not part of the stash. Fork-side diagnosis
-notes are also in the Claude project memory under
-`upstream-2-13-fp-regression-causes`.
+root `conftest.py`, `docs/superpowers/EXPECTED_TEST_FAILURES.md`) is the
+single commit on branch `hold/upstream-2.13.1-attempt-c`. It is the working
+tree of the original `git stash` taken on `bump-upstream-version`, committed
+unchanged on its base `e50e2e8`. It is not meant to be merged. The benchmark runs above are
+in the DuckDB and are not on the branch.
+
+One lesson for whoever picks this up: attempt A passed every unit test and
+still changed nothing in the report. Check any fix end to end, by breaking the
+benchmark DB down per rule (`issues` joined to `evaluation`), and make it act
+where the score is computed (report-side selection, or zeroing the confidence
+of dropped findings), not in `apply_filter` alone.

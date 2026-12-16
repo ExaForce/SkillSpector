@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared ``static_runner.is_code_example`` bypass for fork static analyzers.
+"""Shared ``is_code_example`` bypass for fork static analyzers.
 
-Upstream ``static_runner`` drops a markdown/text finding whose context "looks like an example"
-(contains "such as", "e.g.", ...). A fork analyzer whose finding contexts start with
-``FORK_CONTEXT_PREFIX`` is exempt from that drop. For the lure rules the context is the matched
-line, so the reason is evasion: an attacker can append "# e.g." or "such as" to the lure line in
-a non-executable file and the drop would hide the finding.
+Upstream checks a finding's context for code-example indicators ("such as", "e.g.", ...) twice:
+``static_runner`` drops a markdown/text finding that matches, and
+``meta_analyzer._fallback_filtered`` (``--no-llm``, and findings the LLM did not analyze) halves
+its confidence. A fork analyzer whose finding contexts start with ``FORK_CONTEXT_PREFIX`` is
+exempt from both. For the lure rules the context is the matched line, so the reason is evasion:
+an attacker can append "# e.g." or "such as" to the lure line in a non-executable file, and the
+drop would hide the finding or the downweight would halve its score points (a lone EXA-LU1
+finding scores 11 instead of 22).
 """
 
 from __future__ import annotations
 
 import inspect
 
-from skillspector.nodes.analyzers import static_runner
+from skillspector.nodes.analyzers import common, static_runner
 
 from ._patchlib import PatchDriftError, intercept_module_callable
 
@@ -35,7 +38,10 @@ def apply() -> None:
             "static_runner.is_code_example no longer takes `context` first; "
             "upstream changed — update the exaforce patch."
         )
-    # static_runner._scan_path calls its module-global is_code_example by name.
-    intercept_module_callable(
-        static_runner, "is_code_example", _code_example_interceptor, expected_params=("context",)
-    )
+    # static_runner bound its own name at import (``from .common import is_code_example``) and
+    # _scan_path calls that module global. meta_analyzer._fallback_filtered imports the name
+    # from ``common`` each time it runs, so it sees the patched ``common`` attribute.
+    for module in (static_runner, common):
+        intercept_module_callable(
+            module, "is_code_example", _code_example_interceptor, expected_params=("context",)
+        )
