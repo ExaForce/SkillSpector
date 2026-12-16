@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import pathlib
 
 from .auth import token_manager
 
@@ -12,35 +14,78 @@ PROVIDER = "openai"
 MODEL_ID = "nvidia.nemotron-super-3-120b"
 SCAN_TIMEOUT_SECONDS = 300
 
-# Auto --workers sizing, measured 2026-10-26 on a 48 GB / 16-core Mac: a scan peaks
-# ~150 MB RSS (the largest units ~1 GB) and 96 workers use ~5 cores. Above ~96,
-# Bedrock starts queueing calls (p99 wait 46s at 128) and throughput drops.
+# Auto --workers sizing, measured 2026-10-26 on a 48 GB / 16-core Mac: 96 workers use
+# ~5 cores, and above ~96 Bedrock starts queueing calls (p99 wait 46s at 128) and
+# throughput drops. Peak RSS per scan (2026-12-16, MalSkillBench, LLM path against a
+# stub endpoint): ~130 MB for a median unit, ~210 MB at p99 (1-3 MB of files),
+# ~430 MB for the 12 MB units, ~940 MB for the single 21 MB one. Even the 96 largest
+# units of all 12.7k at once total ~21 GB, inside the half of RAM that 256 MB x 96
+# workers budgets on that Mac.
 WORKER_RAM_BUDGET_BYTES = 256 * 2**20
 WORKERS_PER_CPU = 6
 MAX_AUTO_WORKERS = 96
 # Used when physical RAM can't be read (no os.sysconf on Windows, or a POSIX
 # build without SC_PHYS_PAGES): the old fixed default.
 FALLBACK_WORKERS = 8
+# cgroup v2 limits (Docker, Kubernetes): sysconf and os.cpu_count() report the host,
+# not the container. Absent off Linux and outside a limited cgroup.
+CGROUP_ROOT = pathlib.Path("/sys/fs/cgroup")
 
 # SkillSpector's own "do not install" verdict == this recommendation string.
 MALICIOUS_RECOMMENDATION = "DO_NOT_INSTALL"
 
 
 def default_workers(use_llm: bool = True) -> int:
-    """Scan processes this machine can run: the tighter of the RAM and CPU caps.
+    """Scan processes this machine (or container) can run: the tighter of the RAM
+    and CPU caps.
 
     LLM scans mostly wait on the provider, so they run several per CPU. Static-only
     scans are CPU-bound, so they get one per CPU.
     """
+    ram = _usable_ram_bytes()
+    if ram is None:
+        return FALLBACK_WORKERS
+    by_ram = ram // 2 // WORKER_RAM_BUDGET_BYTES
+    by_cpu = _usable_cpus() * (WORKERS_PER_CPU if use_llm else 1)
+    return max(1, min(by_ram, by_cpu, MAX_AUTO_WORKERS))
+
+
+def _cgroup_fields(name: str) -> list[str]:
+    """Whitespace-split contents of a cgroup v2 file, or [] if it can't be read."""
+    try:
+        return (CGROUP_ROOT / name).read_text().split()
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
+def _usable_ram_bytes() -> int | None:
+    """Physical RAM, lowered to the cgroup memory limit; None if RAM can't be read."""
     try:
         page_size, pages = os.sysconf("SC_PAGE_SIZE"), os.sysconf("SC_PHYS_PAGES")
     except (AttributeError, ValueError, OSError):
-        return FALLBACK_WORKERS
+        return None
     if page_size <= 0 or pages <= 0:  # sysconf returns -1 for an unsupported name
-        return FALLBACK_WORKERS
-    by_ram = page_size * pages // 2 // WORKER_RAM_BUDGET_BYTES
-    by_cpu = (os.cpu_count() or 1) * (WORKERS_PER_CPU if use_llm else 1)
-    return max(1, min(by_ram, by_cpu, MAX_AUTO_WORKERS))
+        return None
+    ram = page_size * pages
+    limit = _cgroup_fields("memory.max")  # "<bytes>" or "max"
+    if limit and limit[0].isdigit():
+        ram = min(ram, int(limit[0]))
+    return ram
+
+
+def _usable_cpus() -> int:
+    """CPUs this process may use: its affinity set, lowered to the cgroup CPU quota."""
+    if hasattr(os, "process_cpu_count"):  # 3.13+
+        cpus = os.process_cpu_count()
+    elif hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count()
+    cpus = cpus or 1
+    quota = _cgroup_fields("cpu.max")  # "<quota> <period>" or "max <period>"
+    if len(quota) == 2 and quota[0].isdigit() and quota[1].isdigit() and int(quota[1]):
+        cpus = min(cpus, max(1, math.ceil(int(quota[0]) / int(quota[1]))))
+    return cpus
 
 
 def bedrock_base_url(region: str) -> str:
