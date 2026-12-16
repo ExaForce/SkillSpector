@@ -143,6 +143,31 @@ def column_or_null(con, table: str, column: str) -> str:
 
 _SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
+# Recorded env (``config_snapshot``) that cannot change what a scan decides: it may differ
+# between the sessions of one run. Everything else recorded is "verdict env": resume pins it,
+# ``arms`` and ``screen`` show it. Fail closed: a new knob (fork flag, model slot, sampling
+# setting) is pinned without being listed; only an exemption here needs a decision.
+OPERATIONAL_ENV = frozenset(
+    {
+        "SKILLSPECTOR_LOG_LEVEL",
+        "SKILLSPECTOR_BENCH_AUTH_WAIT",  # set by `benchmark --auth-wait-seconds`
+        "SKILLSPECTOR_MAX_LLM_CONCURRENCY",  # parallelism only (llm_analyzer_base)
+        "SKILLSPECTOR_SSL_VERIFY",  # TLS verification (anthropic_proxy)
+        "SKILLSPECTOR_STRICT_MODEL_VALIDATION",  # raise vs warn on an unknown model
+    }
+)
+
+
+def is_verdict_env(name: str) -> bool:
+    """True for recorded env whose value can change a scan's verdict.
+
+    That is every variable ``config_snapshot`` records (``SKILLSPECTOR_*`` and
+    ``MODEL_OVERRIDE``, minus secrets) except ``OPERATIONAL_ENV``.
+    """
+    recorded = name.startswith("SKILLSPECTOR_") or name == "MODEL_OVERRIDE"
+    secret = any(m in name for m in _SECRET_MARKERS)
+    return recorded and not secret and name not in OPERATIONAL_ENV
+
 
 def config_snapshot(environ: Mapping[str, str], git_sha: str) -> str:
     """JSON of the run's git sha plus its SKILLSPECTOR_* / MODEL_OVERRIDE env, minus secrets."""

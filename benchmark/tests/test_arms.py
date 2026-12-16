@@ -212,7 +212,7 @@ def test_arms_shows_run_provenance():
     assert "abc1234" in rows["c1"] and "SKILLSPECTOR_EXA_KEEP='1'" in rows["c1"]
     assert "def5678" in rows["c2"] and "same as c1" in rows["c2"]
     assert "SKILLSPECTOR_EXA_GATE: (unset) -> 'any'" in rows["t1"]
-    assert "SKILLSPECTOR_MODEL" not in rows["t1"]  # only EXA flags are shown
+    assert "SKILLSPECTOR_MODEL" not in rows["t1"]  # only differences from c1 are shown
     assert rows["t2"].count("unrecorded") == 2
     assert "different dates" not in md
     assert r.verdict == "PROMISING"  # display only
@@ -372,7 +372,7 @@ def test_arms_reads_a_db_recorded_before_migrations():
         _run(con, rid, tp, 5)
     r = compare_arms(con, ["c1", "c2"], ["t1", "t2"])
     assert r.verdict == "PROMISING", r.reasons
-    assert all(p.git_sha is None and p.exa_env is None for p in r.provenance)
+    assert all(p.git_sha is None and p.verdict_env is None for p in r.provenance)
     assert render_markdown(r).count("unrecorded") >= 4
 
 
@@ -427,3 +427,29 @@ def test_arms_warns_on_unhealthy_control_without_rejecting(tmp_path, kind):
         f"control run c2 failed health: {'; '.join(problems)}"
     ]
     assert "WARNING: control run c2 failed health" in render_markdown(r)
+
+
+def test_arms_provenance_shows_verdict_env_outside_exa_prefix():
+    # PR #21 review: the fork's severity floor and frequency penalty change verdicts too.
+    con = _fresh_db()
+    for rid, tp in (("c1", 100), ("c2", 102), ("t1", 112), ("t2", 114)):
+        _run(con, rid, tp, 5)
+    base = {"SKILLSPECTOR_MODEL": "m", "SKILLSPECTOR_LOG_LEVEL": "ERROR"}
+    for rid in ("c1", "c2", "t2"):
+        _provenance(con, rid, env=base)
+    _provenance(
+        con,
+        "t1",
+        env={
+            **base,
+            "SKILLSPECTOR_META_SEVERITY_FLOOR": "upstream",
+            "SKILLSPECTOR_FREQUENCY_PENALTY": "0",
+            "SKILLSPECTOR_LOG_LEVEL": "DEBUG",
+        },
+    )
+    md = render_markdown(compare_arms(con, ["c1", "c2"], ["t1", "t2"]))
+    rows = {line.split("|")[2].strip(): line for line in md.splitlines() if line.startswith("| ")}
+    assert "SKILLSPECTOR_META_SEVERITY_FLOOR: (unset) -> 'upstream'" in rows["t1"]
+    assert "SKILLSPECTOR_FREQUENCY_PENALTY: (unset) -> '0'" in rows["t1"]
+    assert "LOG_LEVEL" not in md  # operational env is not provenance
+    assert "same as c1" in rows["t2"]

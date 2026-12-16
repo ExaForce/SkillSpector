@@ -82,10 +82,15 @@ uv run remove-run results.duckdb ab12 9f3 c7 --yes   # several at once, no promp
 Every invocation is a **new run** by default (multiple runs coexist in one DB).
 To extend an interrupted run, re-run with `--run-id <id>` (printed when the run
 is created): already-classified units are skipped and only failures re-scanned.
-The resume is refused when its `SKILLSPECTOR_EXA_*` flags, `SKILLSPECTOR_MODEL`,
-`SKILLSPECTOR_PROVIDER`, `MODEL_OVERRIDE` or `--units-file` (path and sha256) differ from
-what the run recorded in `runs.config_json`; re-export the same env and pass the same
-`--units-file`. Runs recorded without `config_json` resume with a warning.
+The resume is refused when env that changes verdicts or `--units-file` (path and sha256)
+differs from what the run recorded in `runs.config_json`; re-export the same env and pass
+the same `--units-file`. That env is every recorded `SKILLSPECTOR_*` variable and
+`MODEL_OVERRIDE` except the operational ones (log level, auth wait, LLM concurrency, SSL
+verification, strict model validation: `OPERATIONAL_ENV` in `benchmark/db.py`). It fails
+closed: a new knob is pinned without being listed. `arms` and `screen` show the same set.
+Runs recorded without `config_json` resume with a warning. The command printed when
+a run aborts on SSO expiry repeats the unit selection (`--units-file`, `--categories`,
+`--limit`) and `--timeout`.
 
 ### Re-checking a previous run
 

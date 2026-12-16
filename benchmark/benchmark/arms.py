@@ -20,14 +20,13 @@ from typing import Literal
 
 import click
 
-from .db import column_or_null
+from .db import column_or_null, is_verdict_env
 from .health import check_health_pooled
 from .report.extras import load_extras
 
 TP_FLOOR = 3
 FP_FLOOR = 2
 RECALL_FP_PER_TP = 8
-EXA_PREFIX = "SKILLSPECTOR_EXA_"
 UNRECORDED = "unrecorded"
 
 
@@ -38,7 +37,7 @@ class RunProvenance:
     arm: str
     run_id: str
     git_sha: str | None  # None: no config_json / no git_sha recorded
-    exa_env: dict[str, str] | None  # SKILLSPECTOR_EXA_* env; None: unrecorded
+    verdict_env: dict[str, str] | None  # env that changes verdicts; None: unrecorded
     started: str | None  # UTC date, YYYY-MM-DD
 
 
@@ -159,9 +158,9 @@ def _provenance(con, control: list[Replicate], treatment: list[Replicate]) -> li
                     arm=arm,
                     run_id=r,
                     git_sha=cfg.get("git_sha"),
-                    exa_env=None
+                    verdict_env=None
                     if env is None
-                    else {k: v for k, v in sorted(env.items()) if k.startswith(EXA_PREFIX)},
+                    else {k: v for k, v in sorted(env.items()) if is_verdict_env(k)},
                     started=started.date().isoformat() if started else None,
                 )
             )
@@ -305,18 +304,18 @@ def _show(v: str | None) -> str:
 
 
 def _env_cell(p: RunProvenance, ref: RunProvenance) -> str:
-    """``p``'s SKILLSPECTOR_EXA_* env, as a diff against the reference (first control) run."""
-    if p.exa_env is None:
+    """``p``'s verdict env, as a diff against the reference (first control) run."""
+    if p.verdict_env is None:
         return UNRECORDED
     if p is ref:
-        flags = ", ".join(f"{k}={v!r}" for k, v in p.exa_env.items()) or "no EXA flags"
+        flags = ", ".join(f"{k}={v!r}" for k, v in p.verdict_env.items()) or "no verdict env"
         return f"reference: {flags}"
-    if ref.exa_env is None:
+    if ref.verdict_env is None:
         return f"reference {ref.run_id} unrecorded"
     diffs = [
-        f"{k}: {_show(ref.exa_env.get(k))} -> {_show(p.exa_env.get(k))}"
-        for k in sorted(set(ref.exa_env) | set(p.exa_env))
-        if ref.exa_env.get(k) != p.exa_env.get(k)
+        f"{k}: {_show(ref.verdict_env.get(k))} -> {_show(p.verdict_env.get(k))}"
+        for k in sorted(set(ref.verdict_env) | set(p.verdict_env))
+        if ref.verdict_env.get(k) != p.verdict_env.get(k)
     ]
     return "; ".join(diffs) or f"same as {ref.run_id}"
 
@@ -330,7 +329,7 @@ def _provenance_lines(r: ArmsResult) -> list[str]:
         f"Run provenance (from runs.config_json; flags relative to the first control, "
         f"{ref.run_id}):",
         "",
-        "| arm | run | git sha | started (UTC) | SKILLSPECTOR_EXA_* |",
+        "| arm | run | git sha | started (UTC) | verdict env (SKILLSPECTOR_EXA_*, model, ...) |",
         "|---|---|---|---|---|",
     ]
     for p in r.provenance:

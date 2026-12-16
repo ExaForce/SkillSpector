@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shlex
 import sys
 import uuid
 from collections.abc import Mapping
@@ -40,6 +41,7 @@ from .db import (
     config_snapshot,
     current_git_sha,
     delete_runs,
+    is_verdict_env,
     open_db,
     print_summary,
     purge_incomplete,
@@ -50,6 +52,8 @@ from .db import (
 from .models import ScanResult
 from .runner import scan_worker
 from .utils import quiet_logging
+
+DEFAULT_CATEGORIES = "skill,code"
 
 
 @click.command()
@@ -87,14 +91,15 @@ from .utils import quiet_logging
     "--run-id",
     help="extend an existing run instead of starting a new one: re-scan only "
     "its unfinished units and append into the same run (requires -o pointing "
-    "at the DB that holds it). Refused when SKILLSPECTOR_EXA_*, SKILLSPECTOR_MODEL/"
-    "PROVIDER, MODEL_OVERRIDE or --units-file differ from what the run recorded. "
+    "at the DB that holds it). Refused when recorded SKILLSPECTOR_*/MODEL_OVERRIDE "
+    "env (except log level, auth wait, LLM concurrency, SSL verify, strict model "
+    "validation) or --units-file differ from what the run recorded. "
     "Default: every invocation is a new run.",
 )
 @click.option("--no-llm", is_flag=True, help="static analysis only (no LLM)")
 @click.option(
     "--categories",
-    default="skill,code",
+    default=DEFAULT_CATEGORIES,
     show_default=True,
     help="comma-separated unit categories to scan (skill, code, prompt). Prompts "
     "are EXCLUDED by default -- they are raw prompt-injection samples, not the "
@@ -214,10 +219,31 @@ def print_units_file_selection(selected: int, missing: int) -> None:
     print(f"--units-file: selected {selected} units ({missing} not found)")
 
 
-# Env that changes what a scan decides: a resumed run must see exactly what it started with.
-# Other recorded env (log level, auth wait, ...) may differ between sessions.
-_RESUME_PINNED_PREFIX = "SKILLSPECTOR_EXA_"
-_RESUME_PINNED_ENV = frozenset({"SKILLSPECTOR_MODEL", "SKILLSPECTOR_PROVIDER", "MODEL_OVERRIDE"})
+def resume_command(args: SimpleNamespace, root: pathlib.Path, out_path, run_id: str) -> str:
+    """The shell command that extends ``run_id``: same unit source and unit selection.
+
+    Repeats what picks the units (DATASET_PATH or --from-run, --units-file, --categories,
+    --limit) and --timeout, so the resume scans the same unit set and passes
+    :func:`verify_resume_config`; the verdict env must still be re-exported by hand.
+    """
+    if args.from_run:
+        argv = ["--from-run", args.from_run]
+        if args.failures_only:
+            argv.append("--failures-only")
+        if args.dataset:
+            argv += ["--dataset", str(pathlib.Path(args.dataset).resolve())]
+    else:
+        argv = [str(root)]
+        if args.categories != DEFAULT_CATEGORIES:  # applied to DATASET_PATH only
+            argv += ["--categories", args.categories]
+    if getattr(args, "units_file", None):
+        argv += ["--units-file", str(pathlib.Path(args.units_file).resolve())]
+    if args.limit:
+        argv += ["--limit", str(args.limit)]
+    if args.timeout != SCAN_TIMEOUT_SECONDS:
+        argv += ["--timeout", f"{args.timeout:g}"]
+    argv += ["-o", str(out_path), "--run-id", run_id]
+    return shlex.join([pathlib.Path(sys.argv[0]).name, *argv])
 
 
 def units_file_record(path: str | os.PathLike | None) -> dict | None:
@@ -248,18 +274,16 @@ def _show_units_file(rec: dict | None) -> str:
 def resume_config_mismatches(stored_json: str, current_json: str) -> list[str]:
     """What differs between a run's recorded config and this invocation's, as "name: old -> new".
 
-    Compared: env vars named ``SKILLSPECTOR_EXA_*``, ``SKILLSPECTOR_MODEL``,
-    ``SKILLSPECTOR_PROVIDER`` and ``MODEL_OVERRIDE`` (unset vs set counts as different), and
-    the ``units_file`` record (a config without the key counts as no units file). Nothing
-    else (git sha, other env) is compared.
+    Compared: env that changes verdicts (:func:`benchmark.db.is_verdict_env`; unset vs
+    set counts as different), and the ``units_file`` record (a config without the key
+    counts as no units file). Nothing else (git sha, other env) is compared.
     """
     stored, current = json.loads(stored_json), json.loads(current_json)
     old_env, new_env = stored.get("env") or {}, current.get("env") or {}
     out = [
         f"{k}: {_show_env(old_env.get(k))} -> {_show_env(new_env.get(k))}"
         for k in sorted(set(old_env) | set(new_env))
-        if (k.startswith(_RESUME_PINNED_PREFIX) or k in _RESUME_PINNED_ENV)
-        and old_env.get(k) != new_env.get(k)
+        if is_verdict_env(k) and old_env.get(k) != new_env.get(k)
     ]
     old_uf, new_uf = stored.get("units_file"), current.get("units_file")
     if old_uf != new_uf:
@@ -277,7 +301,7 @@ def verify_resume_config(con, run_id: str, current_json: str) -> None:
     if stored is None:
         print(
             f"WARNING: run {run_id} has no recorded config_json; cannot verify that this "
-            "resume uses the same SKILLSPECTOR_EXA_* flags, model and --units-file."
+            "resume uses the same verdict env (SKILLSPECTOR_EXA_*, model, ...) and --units-file."
         )
         return
     mismatches = resume_config_mismatches(stored, current_json)
@@ -484,21 +508,11 @@ def _run_benchmark(args: SimpleNamespace) -> int:
     con.execute("UPDATE runs SET finished_at = ? WHERE run_id = ?", [datetime.now(UTC), run_id])
     if aborted:
         con.close()
-        # Reconstruct the unit-source part of the original command so the resume
-        # hint is runnable: --from-run has no positional DATASET_PATH.
-        if args.from_run:
-            source = f"--from-run {args.from_run}"
-            if args.failures_only:
-                source += " --failures-only"
-            if args.dataset:
-                source += f" --dataset {args.dataset}"
-        else:
-            source = str(root)
         print(
             "\nABORTED: AWS credentials were not restored in time; progress is saved.\n"
-            "  Run `aws sso login`, then re-run with --run-id to extend this run:\n"
-            f"    {pathlib.Path(sys.argv[0]).name} {source} -o {out_path} "
-            f"--run-id {run_id}",
+            "  Run `aws sso login`, then re-run with --run-id to extend this run\n"
+            "  (with the same SKILLSPECTOR_* env exported):\n"
+            f"    {resume_command(args, root, out_path, run_id)}",
             file=sys.stderr,
         )
         return 3
