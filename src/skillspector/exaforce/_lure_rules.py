@@ -7,11 +7,12 @@ Install instructions that hand the agent (or its user) code from an anonymous so
   piped or chained to a shell, ``iex``/``Invoke-Expression``, ``python`` or ``node``, optionally by
   path and behind ``sudo [opts]``/``env [opts] [VAR=val]``; or wrapped in
   ``bash -c "$(curl ...)"``/``eval``/``source <(...)``/``. <(...)``/``iex (iwr ...)``) where the URL
-  host is a literal IPv4 address (loopback excluded, user info before it allowed) or a public
-  paste/snippet service from ``PASTE_HOSTS``. A vendor's own domain does not match.
+  host is an IP literal (IPv4 in any form curl accepts, or bracketed IPv6; loopback excluded, user
+  info before it allowed) or a public paste/snippet service from ``PASTE_HOSTS``, with or without
+  a trailing dot. A vendor's own domain does not match.
 - ``EXA-LU4`` (HIGH): base64-decoded content executed (``base64 -d`` piped to a shell or interpreter,
-  with the same path/``sudo``/``env`` forms; PowerShell ``-EncodedCommand`` with a payload;
-  ``FromBase64String`` with ``iex``).
+  with the same path/``sudo``/``env`` forms; PowerShell ``-EncodedCommand``, in any spelling pwsh
+  accepts, with a payload; ``FromBase64String`` with ``iex``).
 
 Two further candidates (LU2 archive-plus-password, LU3 integrity-check bypass) were prototyped
 offline and DROPped by the pre-registered precision bar, so they are not shipped here.
@@ -28,12 +29,12 @@ in it; the bypass exists because an attacker can append a code-example indicator
 "such as") to the lure line itself in a non-executable file such as ``SKILL.md``, which would
 otherwise make ``is_code_example`` drop the finding or halve its score points.
 
-Gaps inside a line are unbounded, so padding inside the command (a long URL, a padded header)
-cannot split the parts of a lure. Each branch is anchored at a line start and commits to the first
-lead token, host and wrapper it meets (see ``PATTERN_SOURCES``), which keeps every pattern linear
-in the line length; the regex is tried only on lines holding the rule's hint (``_HINTS``). Lines
-longer than ``MAX_LINE_CHARS`` are matched in overlapping windows rather than skipped (skipping
-would let an attacker pad the lure line). Worst case about 1.5 s per MB on adversarial input.
+Gaps inside a line are unbounded and every line is matched whole, however long, so padding inside
+the command (a long URL, a padded header) cannot split the parts of a lure. Each branch is anchored
+at a line start and commits to the first lead token, host and wrapper it meets (see
+``PATTERN_SOURCES``), which keeps every pattern linear in the line length; the regex is tried
+only on lines holding the rule's hint (``_HINTS``). Worst case about 0.4 s per MB on adversarial
+input.
 """
 
 from __future__ import annotations
@@ -63,20 +64,10 @@ CONTEXT_MARKER = FORK_CONTEXT_PREFIX + "lure] "
 CONFIDENCE = 0.9
 MAX_FINDINGS_PER_RULE = 10  # per file
 _FLAGS = re.IGNORECASE | re.MULTILINE
-# Lines longer than this are scanned in windows of this many characters, which caps the span of
-# a match on such a line. ``benchmark/benchmark/rulelab.py`` mirrors these constants so offline
-# and live agree.
+# A finding on a line longer than this gets an excerpt centred on the match, not the line start.
 MAX_LINE_CHARS = 4096
-# Consecutive windows overlap by WINDOW_OVERLAP, so any lure up to WINDOW_OVERLAP chars long lies
-# wholly inside some window wherever it starts on a long line
-# (``test_lure_up_to_window_overlap_found_anywhere_on_long_line``). Lines up to MAX_LINE_CHARS
-# have no span limit. Whitespace runs over 16 chars are collapsed to one space before matching
-# (``_normalize``): every pattern accepts a single space wherever it accepts a run.
-WINDOW_OVERLAP = 2048
-# Head and tail kept when the middle of a long line is blanked for the whole-file pass, so a
-# multi-line match (FromBase64String ... newline ... iex) that touches a line end still works.
-LONG_LINE_KEEP = 512
-_LONG_LINE = re.compile(rf"[^\n]{{{MAX_LINE_CHARS + 1},}}")
+# Whitespace runs over 16 chars are collapsed to one space before matching (``_normalize``):
+# every pattern accepts a single space wherever it accepts a run.
 _WS_RUN = re.compile(r"[^\S\n]{17,}")
 
 # Public, general-purpose paste/snippet services. Never add a host because it appears in the
@@ -108,25 +99,54 @@ PASTE_HOSTS: tuple[str, ...] = (
     "codepad.org",  # codepad
 )
 
+# Loopback, in every IP literal form _HOST accepts: a first part of 127 (decimal, hex or octal)
+# before a dot (127.0.0.1, 127.1, 0x7f.1, 0177.0.0.1); a whole 32-bit integer in 127.0.0.0/8
+# (decimal 2130706432-2147483647, hex 0x7fXXXXXX, octal 0177XXXXXXXX); IPv6 ::1 in any zero
+# spelling, or IPv4-mapped 127/8.
+_LOOPBACK = (
+    r"(?:127|0x0*7f|0+177)\."
+    r"|(?:21(?:3(?:070(?:64(?:3[2-9]|[4-9]\d)|6[5-9]\d\d|[7-9]\d{3})|07[1-9]\d{4}|0[89]\d{5}"
+    r"|[1-9]\d{6})|4(?:[0-6]\d{6}|7(?:[0-3]\d{5}|4(?:[0-7]\d{4}|8(?:[0-2]\d{3}|3(?:[0-5]\d\d"
+    r"|6(?:[0-3]\d|4[0-7])))))))|0x0*7f[0-9a-f]{6}|0+177[0-7]{8})(?![0-9a-fx])"
+    r"|\[(?:0{0,4}:){2,7}0{0,3}1(?:%25[^\]\s]{0,32})?\]"
+    r"|\[(?:0{0,4}:){2,6}ffff:(?:127\.|7f[0-9a-f]{2}:)"
+)
+
+# The URL host of EXA-LU1: the FIRST non-loopback IP literal or paste host after the lead token
+# (atomic, see below). A numeric IPv4 in any form curl accepts (integer, hex, octal, 1-4 parts:
+# 3405803785, 0xCB007109, 0313.0.0161.011, 203.0.28937) or a bracketed IPv6 literal counts only
+# right after a scheme (with optional user info), so a flag value (``--retry 3``) or an @file
+# (``-d @1``) is not a host. A dotted-decimal IPv4 or a paste host also counts without a scheme
+# (``curl 203.0.113.9/x``), after user info, or quoted. One trailing dot (a fully-qualified name,
+# which curl resolves) is allowed. The user info scan stops at the first ``/``, so it is linear.
+_HOST = (
+    r"(?>[^\n]*?"
+    r"(?:https?://(?:[^\s/?#@]*@)?(?!" + _LOOPBACK + r")"
+    r"(?:(?:0x[0-9a-f]{1,16}|\d{1,16})(?:\.(?:0x[0-9a-f]{1,16}|\d{1,16})){0,3}"
+    r"|\[[0-9a-f]{0,4}:[0-9a-f:.]{1,45}(?:%25[\w.~-]{1,32})?\])"
+    r"|(?:https?://|(?<=[\s\"'(=@]))(?!" + _LOOPBACK + r")"
+    r"(?:(?:\d{1,3}\.){3}\d{1,3}|(?:www\.)?(?:pastebin\.com|paste\.ee|pastie\.org|"
+    r"hastebin\.com|dpaste\.com|dpaste\.org|paste\.rs|termbin\.com|ix\.io|sprunge\.us|"
+    r"rentry\.co|rentry\.org|controlc\.com|justpaste\.it|paste\.debian\.net|bpa\.st|"
+    r"paste\.mozilla\.org|gist\.github\.com|gist\.githubusercontent\.com|glot\.io|0bin\.net|"
+    r"paste\.gg|pastes\.dev|codepad\.org)))"
+    r"\.?(?![\w.-]))"
+)
+
 # Every top-level branch has the shape ``^(?>[^\n]*?(?=LEAD))(LEAD ...)``: anchored at a line
-# (or window) start, it commits atomically to the FIRST lead token on the line, and each later
-# step likewise commits to the first host / wrapper after it. Gaps inside a line are unbounded,
-# which loses nothing: any lead, host or exec that matches after a later token also comes after
-# the first one. Commitment stops the engine from retrying later lead tokens, so each branch is
-# one pass over the line (linear) and padding inside the command cannot push the parts apart.
-# The one capturing group per branch is the reported match (``_core_start``).
+# start, it commits atomically to the FIRST lead token on the line, and each later step likewise
+# commits to the first host / wrapper after it. Gaps inside a line are unbounded, which loses
+# nothing: any lead, host or exec that matches after a later token also comes after the first
+# one. Commitment stops the engine from retrying later lead tokens, so each branch is one pass
+# over the line (linear in its length, however long) and padding inside the command cannot push
+# the parts apart. The one capturing group per branch is the reported match (``_core_start``).
 PATTERN_SOURCES: dict[str, str] = {
     "EXA-LU1": (
         # fetch ... host ... (| or && or ;) [sudo [opts]] [env [opts] [VAR=val]] [/path/]exec
         r"^(?>[^\n]*?(?=\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b))"
         r"(\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
-        r"(?>[^\n]*?(?:https?://|(?<=[\s\"'(=@]))(?!127\.)"
-        r"(?:(?:\d{1,3}\.){3}\d{1,3}|(?:www\.)?(?:pastebin\.com|paste\.ee|pastie\.org|"
-        r"hastebin\.com|dpaste\.com|dpaste\.org|paste\.rs|termbin\.com|ix\.io|sprunge\.us|"
-        r"rentry\.co|rentry\.org|controlc\.com|justpaste\.it|paste\.debian\.net|bpa\.st|"
-        r"paste\.mozilla\.org|gist\.github\.com|gist\.githubusercontent\.com|glot\.io|0bin\.net|"
-        r"paste\.gg|pastes\.dev|codepad\.org))(?![\w.-]))"
-        r"[^\n]*?(?:\||&&|;)\s{0,16}"
+        + _HOST
+        + r"[^\n]*?(?:\||&&|;)\s{0,16}"
         r"(?:(?:/[\w.-]{1,64}){0,16}/)?(?:sudo\s{1,16}(?:-\S{1,32}\s{1,16}(?:(?!-)\S{1,32}\s{1,16})?){0,16})?"
         r"(?:(?:/[\w.-]{1,64}){0,16}/)?(?:env\s{1,16}(?:-\S{1,32}\s{1,16}){0,16}(?:\w{1,64}=\S{0,256}\s{1,16}){0,16})?"
         r"(?:(?:/[\w.-]{1,64}){0,16}/)?"
@@ -138,22 +158,14 @@ PATTERN_SOURCES: dict[str, str] = {
         r"|\b(?:eval|source)[^\S\n]{1,16}|(?<![^\s;&|(])\.[^\S\n]{1,16})[\"']?(?:\$\(|<\(|`)[^\S\n]{0,16}(?:curl|wget)\b))"
         r"((?:\b(?:ba|z|da|k)?sh[^\S\n]{1,16}(?:-\w{1,32}[^\S\n]{1,16}){0,16}"
         r"|\b(?:eval|source)[^\S\n]{1,16}|(?<![^\s;&|(])\.[^\S\n]{1,16})[\"']?(?:\$\(|<\(|`)[^\S\n]{0,16}(?:curl|wget)\b"
-        r"(?>[^\n]*?(?:https?://|(?<=[\s\"'(=@]))(?!127\.)"
-        r"(?:(?:\d{1,3}\.){3}\d{1,3}|(?:www\.)?(?:pastebin\.com|paste\.ee|pastie\.org|"
-        r"hastebin\.com|dpaste\.com|dpaste\.org|paste\.rs|termbin\.com|ix\.io|sprunge\.us|"
-        r"rentry\.co|rentry\.org|controlc\.com|justpaste\.it|paste\.debian\.net|bpa\.st|"
-        r"paste\.mozilla\.org|gist\.github\.com|gist\.githubusercontent\.com|glot\.io|0bin\.net|"
-        r"paste\.gg|pastes\.dev|codepad\.org))(?![\w.-])))"
+        + _HOST
+        + r")"
         # iex (iwr ... host ...) / iex ((New-Object Net.WebClient).DownloadString('host'))
         r"|^(?>[^\n]*?(?=\b(?:iex|invoke-expression)\b))"
         r"(\b(?:iex|invoke-expression)\b"
         r"(?>[^\n]*?\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|curl|wget)\b)"
-        r"(?>[^\n]*?(?:https?://|(?<=[\s\"'(=@]))(?!127\.)"
-        r"(?:(?:\d{1,3}\.){3}\d{1,3}|(?:www\.)?(?:pastebin\.com|paste\.ee|pastie\.org|"
-        r"hastebin\.com|dpaste\.com|dpaste\.org|paste\.rs|termbin\.com|ix\.io|sprunge\.us|"
-        r"rentry\.co|rentry\.org|controlc\.com|justpaste\.it|paste\.debian\.net|bpa\.st|"
-        r"paste\.mozilla\.org|gist\.github\.com|gist\.githubusercontent\.com|glot\.io|0bin\.net|"
-        r"paste\.gg|pastes\.dev|codepad\.org))(?![\w.-])))"
+        + _HOST
+        + r")"
     ),
     "EXA-LU4": (
         # base64 -d ... | [sudo [opts]] [env [opts] [VAR=val]] [/path/]shell or interpreter
@@ -171,9 +183,11 @@ PATTERN_SOURCES: dict[str, str] = {
         r"((?:\b(?:ba|z|da|k)?sh[^\S\n]{1,16}(?:-\w{1,32}[^\S\n]{1,16}){0,16}"
         r"|\b(?:eval|source)[^\S\n]{1,16}|(?<![^\s;&|(])\.[^\S\n]{1,16})[\"']?(?:\$\(|<\(|`)[^\n]*?"
         r"\bbase64\s{1,16}(?:-\w{1,32}\s{1,16}){0,16}?(?:-[a-z]{0,16}d[a-z]{0,16}|--decode)\b)"
-        # PowerShell -EncodedCommand (or an accepted abbreviation) with a payload
+        # PowerShell -EncodedCommand with a payload: any prefix of it (-e, -en, -enc ...) or -ec,
+        # behind -, --, / or a Unicode dash (en dash, em dash, horizontal bar), as pwsh accepts
         r"|^(?>[^\n]*?(?=\b(?:powershell|pwsh)(?:\.exe)?\b))"
-        r"(\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*?\s-(?:e|ec|enc\w{0,16})\s{1,16}"
+        r"(\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*?\s(?:[-\u2013-\u2015]{1,2}|/)"
+        r"(?:e|ec|en|enc\w{0,16})\s{1,16}"
         r"(?:[a-z0-9+/]{16,64}={0,2}|\$\w{1,64}))"
         # FromBase64String then iex / Invoke-Expression (same line, or within 400 chars after it)
         r"|^(?>[^\n]*?(?=\bfrombase64string\b))"
@@ -248,28 +262,9 @@ def _normalize(content: str) -> str:
     return _WS_RUN.sub(" ", content)
 
 
-def _blank_middle(m: re.Match[str]) -> str:
-    """Blank the middle of a long line but keep its length and its first/last LONG_LINE_KEEP chars.
-
-    The blank starts and ends with a newline, so the kept head and tail are separate lines: with
-    unbounded in-line gaps they would otherwise join into a match no window of the real line
-    holds. Offsets are unchanged, and line numbers are counted in the original text.
-    """
-    s = m.group(0)
-    blank = "\n" + " " * (len(s) - 2 * LONG_LINE_KEEP - 2) + "\n"
-    return s[:LONG_LINE_KEEP] + blank + s[-LONG_LINE_KEEP:]
-
-
 def _core_start(m: re.Match[str]) -> int:
     """Start of the reported match: the branch's capturing group, not the anchored line prefix."""
     return m.start(m.lastindex or 0)
-
-
-def _windows(line: str):
-    """Yield (offset, window): ``MAX_LINE_CHARS``-char windows overlapping by WINDOW_OVERLAP."""
-    step = MAX_LINE_CHARS - WINDOW_OVERLAP
-    for i in range(0, max(len(line) - WINDOW_OVERLAP, 1), step):
-        yield i, line[i : i + MAX_LINE_CHARS]
 
 
 def _hinted_line_matches(rule_id: str, pattern: re.Pattern[str], text: str):
@@ -291,40 +286,19 @@ def _hinted_line_matches(rule_id: str, pattern: re.Pattern[str], text: str):
             pos = max(pos, resume)
 
 
-def _long_line_match(
-    rule_id: str, pattern: re.Pattern[str], line: str
-) -> tuple[int, re.Match[str]] | None:
-    """First match in any window of one long line, as (offset in the line, match)."""
-    hint = _HINTS[rule_id]
-    for offset, window in _windows(line):
-        if hint.search(window) and (m := pattern.search(window)):
-            return offset + _core_start(m), m
-    return None
-
-
 def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
     """Find remote-installer lures (EXA-LU1, EXA-LU4) in one file.
 
-    Offsets are into the normalized text, which keeps every newline, so line numbers are exact.
+    Every line is matched whole, however long. Offsets are into the normalized text, which keeps
+    every newline, so line numbers are exact.
     """
     findings: list[AnalyzerFinding] = []
     content = _normalize(content)
-    # Same length as content: only the middle of a long line is blanked.
-    short = _LONG_LINE.sub(_blank_middle, content)
-    long_lines = [(m.start(), m.end(), m.group(0)) for m in _LONG_LINE.finditer(content)]
     for rule_id, pattern in PATTERNS.items():
-        hits: list[tuple[int, re.Match[str]]] = [
-            (_core_start(m), m) for m in _hinted_line_matches(rule_id, pattern, short)
-        ]
-        for line_start, line_end, line in long_lines:
-            if any(line_start <= pos <= line_end for pos, _ in hits):
-                continue  # at most one finding per rule per line
-            if (found := _long_line_match(rule_id, pattern, line)) is not None:
-                hits.append((line_start + found[0], found[1]))
-        hits.sort(key=lambda h: h[0])
-        for count, (start, match) in enumerate(hits):
+        for count, match in enumerate(_hinted_line_matches(rule_id, pattern, content)):
             if count >= MAX_FINDINGS_PER_RULE:
                 break
+            start = _core_start(match)
             line_no = content.count("\n", 0, start) + 1
             line_start = content.rfind("\n", 0, start) + 1
             line_end = content.find("\n", start)
