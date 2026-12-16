@@ -26,6 +26,7 @@ from benchmark import screen
 from benchmark.db import _EVAL_VIEW, _SCHEMA
 from benchmark.screen import (
     build_batches,
+    identical_arms,
     judge,
     main,
     render_table,
@@ -121,7 +122,7 @@ FAKE_BENCHMARK = textwrap.dedent(
     if not con.execute("SELECT 1 FROM runs WHERE run_id = ?", [rid]).fetchone():
         con.execute(
             "INSERT INTO runs (run_id, started_at, config_json) VALUES (?, ?, ?)",
-            [rid, datetime.now(), json.dumps({"git_sha": "fake", "env": entry["exa"]})],
+            [rid, datetime.now(), json.dumps({"git_sha": plan["git_sha"], "env": entry["exa"]})],
         )
     for u in units:
         truth, pred = plan["outcomes"][arm][u]
@@ -167,11 +168,12 @@ class Bench:
             monkeypatch.delenv(k)
         self.plan(CONTROL, POSITIVE)
 
-    def plan(self, control, treatment, stall=0, fail=None, skip=()):
+    def plan(self, control, treatment, stall=0, fail=None, skip=(), git_sha="fake"):
         self.plan_path.write_text(
             json.dumps(
                 {
                     "record": str(self.record),
+                    "git_sha": git_sha,
                     "stall": stall,
                     "fail": fail,
                     "skip": list(skip),
@@ -186,7 +188,11 @@ class Bench:
             _insert_run(con, run_id, outcomes, **kw)
         con.close()
 
-    def invoke(self, *args, label="t"):
+    def invoke(self, *args, label="t", default_env=True):
+        # Without a --treatment-env both arms run the same configuration, which the screen
+        # stops after batch 1; tests about other behavior get a treatment flag by default.
+        if default_env and "--treatment-env" not in args:
+            args = (*args, "--treatment-env", "SKILLSPECTOR_EXA_BENCH=on")
         base = [str(self.dataset), "--db", str(self.db), "--units-file", str(self.units_file)]
         base += ["--ref-run", "ref", "--label", label, "--batch-size", "10"]
         base += ["--out-dir", str(self.out)]
@@ -833,3 +839,110 @@ def test_categories_pass_through_to_scans(bench):
     assert r.exit_code == 0, r.output
     assert all("--categories" not in c["argv"] for c in bench.calls()[-6:])
     assert bench.manifest("default")["categories"] is None
+
+
+# --- PR #21 review: a flag exported in the shell must not leak into the other arm -------------
+
+
+def test_refuses_when_shell_exports_a_flag_only_one_arm_sets(bench, monkeypatch):
+    # The flag under test is exported in the shell: control would inherit the treatment.
+    monkeypatch.setenv("SKILLSPECTOR_EXA_FOO", "1")
+    r = bench.invoke("--treatment-env", "SKILLSPECTOR_EXA_FOO=1")
+    assert r.exit_code != 0
+    assert "SKILLSPECTOR_EXA_FOO" in r.output and "--control-env" in r.output, r.output
+    assert bench.calls() == []  # refused before any scan
+    assert not (bench.out / "t").exists()
+
+
+def test_explicit_control_value_overrides_the_shell(bench, monkeypatch):
+    monkeypatch.setenv("SKILLSPECTOR_EXA_FOO", "1")
+    r = bench.invoke(
+        "--treatment-env", "SKILLSPECTOR_EXA_FOO=1", "--control-env", "SKILLSPECTOR_EXA_FOO=0"
+    )
+    assert r.exit_code == 0, r.output
+    assert [c["exa"] for c in bench.calls()] == [
+        {"SKILLSPECTOR_EXA_FOO": "0"},
+        {"SKILLSPECTOR_EXA_FOO": "1"},
+    ] * 3
+
+
+def test_prints_and_records_each_arms_verdict_env(bench, monkeypatch):
+    # A flag neither arm sets is shared by both: allowed, but shown and recorded.
+    monkeypatch.setenv("SKILLSPECTOR_EXA_SHARED", "on")
+    monkeypatch.setenv("SKILLSPECTOR_LOG_LEVEL", "DEBUG")  # operational: not shown
+    r = bench.invoke("--treatment-env", "SKILLSPECTOR_EXA_FOO=1")
+    assert r.exit_code == 0, r.output
+    lines = r.output.splitlines()
+    control = next(x for x in lines if x.startswith("control env:"))
+    treatment = next(x for x in lines if x.startswith("treatment env:"))
+    assert "SKILLSPECTOR_EXA_SHARED='on'" in control and "FOO" not in control
+    assert "SKILLSPECTOR_EXA_SHARED='on'" in treatment
+    assert "SKILLSPECTOR_EXA_FOO='1'" in treatment
+    assert "LOG_LEVEL" not in r.output
+    m = bench.manifest()
+    assert m["verdict_env"]["control"] == {"SKILLSPECTOR_EXA_SHARED": "on"}
+    assert m["verdict_env"]["treatment"] == {
+        "SKILLSPECTOR_EXA_FOO": "1",
+        "SKILLSPECTOR_EXA_SHARED": "on",
+    }
+
+
+def test_secrets_are_never_printed_or_recorded(bench, monkeypatch):
+    monkeypatch.setenv("SKILLSPECTOR_API_KEY", "sekrit-1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sekrit-2")
+    r = bench.invoke("--treatment-env", "OPENAI_API_KEY=other")  # leaks into control
+    assert r.exit_code != 0 and "OPENAI_API_KEY" in r.output
+    assert "sekrit" not in r.output
+    r = bench.invoke("--treatment-env", "SKILLSPECTOR_EXA_FOO=1", label="ok")
+    assert r.exit_code == 0, r.output
+    assert "sekrit" not in r.output and "API_KEY" not in r.output
+    assert "sekrit" not in (bench.out / "ok" / "manifest.json").read_text()
+
+
+# --- identical arms: the treatment ran exactly the control's configuration -------------------
+
+
+def test_stops_after_batch_1_when_both_scanned_arms_are_identical(bench):
+    flag = "SKILLSPECTOR_EXA_FOO=1"
+    r = bench.invoke("--treatment-env", flag, "--control-env", flag)
+    assert r.exit_code != 0
+    assert "identical" in r.output and "SKILLSPECTOR_EXA_FOO" in r.output, r.output
+    assert len(bench.calls()) == 2  # batch 1's control and treatment, then stop
+    m = bench.manifest()
+    assert m["result"] == "IDENTICAL_ARMS" and m["looks"] == []
+
+
+def test_stops_when_the_treatment_matches_reused_controls(bench):
+    bench.add_runs(("C1", CONTROL, {}), ("C2", CONTROL, {}))  # recorded env {}, sha "fake"
+    r = bench.invoke("--control-runs", "C1,C2", default_env=False)  # forgot --treatment-env
+    assert r.exit_code != 0 and "identical" in r.output, r.output
+    assert len(bench.calls()) == 1
+
+
+def test_a_treatment_flag_or_a_new_sha_is_not_identical(bench):
+    bench.add_runs(("C1", CONTROL, {}), ("C2", CONTROL, {}))
+    assert bench.invoke("--control-runs", "C1,C2").exit_code == 0  # default treatment flag
+    bench.plan(CONTROL, POSITIVE, git_sha="new")  # a code change: same env, other sha
+    r = bench.invoke("--control-runs", "C1,C2", default_env=False, label="code")
+    assert r.exit_code == 0, r.output
+
+
+@pytest.mark.parametrize("sha", ["fake-dirty", "unknown"])
+def test_identical_check_fails_open_without_a_clean_sha(bench, sha):
+    # Uncommitted src changes may be the candidate: same env does not mean same scanner.
+    bench.plan(CONTROL, POSITIVE, git_sha=sha)
+    flag = "SKILLSPECTOR_EXA_FOO=1"
+    r = bench.invoke("--treatment-env", flag, "--control-env", flag)
+    assert r.exit_code == 0, r.output
+
+
+def test_identical_arms_ignores_operational_env_and_needs_recorded_config():
+    con = _fresh_db()
+    for rid, env in (("c", {"SKILLSPECTOR_LOG_LEVEL": "ERROR"}), ("t", {})):
+        con.execute(
+            "INSERT INTO runs (run_id, config_json) VALUES (?, ?)",
+            [rid, json.dumps({"git_sha": "abc", "env": env})],
+        )
+    con.execute("INSERT INTO runs (run_id) VALUES ('old')")  # before config_json existed
+    assert identical_arms(con, ["c"], "t") is not None
+    assert identical_arms(con, ["c", "old"], "t") is None

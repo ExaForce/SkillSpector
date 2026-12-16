@@ -42,13 +42,14 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from statistics import mean, stdev
 
 import click
 
 from .arms import RECALL_FP_PER_TP, TP_FLOOR, noise_floors, parse_replicates
-from .db import column_or_null
+from .db import column_or_null, is_verdict_env
 from .main import read_units_file
 
 BATCH_SIZE = 150
@@ -418,6 +419,38 @@ def provenance_warnings(con, control_ids: list[str], treatment_ids: list[str]) -
     return out
 
 
+def identical_arms(con, control_ids: list[str], treatment_id: str) -> str | None:
+    """Why the treatment ran exactly the control's configuration, or None.
+
+    Identical when the treatment run and every control run recorded the same verdict env
+    (:func:`benchmark.db.is_verdict_env`) and the same clean git sha: the screen would then
+    measure noise and could stop FUTILE on a candidate it never ran. Fails open (None) when a
+    run has no ``config_json`` or its sha is unknown or ``-dirty``, since uncommitted ``src``
+    changes may be the candidate.
+    """
+    config_json = column_or_null(con, "runs", "config_json")
+
+    def setup(rid: str) -> tuple[str, tuple] | None:
+        row = con.execute(f"SELECT {config_json} FROM runs WHERE run_id = ?", [rid]).fetchone()
+        cfg = json.loads(row[0]) if row and row[0] else {}
+        sha = cfg.get("git_sha") or "unknown"
+        if sha == "unknown" or sha.endswith("-dirty"):
+            return None
+        env = (cfg.get("env") or {}).items()
+        return sha, tuple(sorted((k, v) for k, v in env if is_verdict_env(k)))
+
+    setups = [setup(r) for r in [*control_ids, treatment_id]]
+    if None in setups or len(set(setups)) > 1:
+        return None
+    sha, env = setups[0]
+    shown = ", ".join(f"{k}={v!r}" for k, v in env) or "(none)"
+    return (
+        f"treatment run {treatment_id} and control run(s) {', '.join(control_ids)} are "
+        f"identical (git sha {sha}, verdict env {shown}): the screen would test nothing. "
+        "Set the candidate with --treatment-env, or commit the code change it tests."
+    )
+
+
 def _num(x: float | None, fmt: str) -> str:
     return "n/a" if x is None else format(x, fmt)
 
@@ -581,6 +614,31 @@ def _parse_env(pairs: tuple[str, ...]) -> dict[str, str]:
     return out
 
 
+def inherited_leaks(
+    parent: Mapping[str, str], env: dict[str, dict[str, str]], scanned: tuple[str, ...]
+) -> list[str]:
+    """Env one arm sets that a scanned arm would inherit from the parent instead.
+
+    Each scan runs with the parent env plus its own arm's ``--*-env``. A key that only the
+    other arm sets, but that the parent also exports, reaches this arm with the parent's
+    value: export the flag under test and set it for the treatment, and the control runs
+    the treatment too. Returns one line per leak, naming the key but not its value (the key
+    may hold a credential).
+    """
+    out = []
+    for arm in scanned:
+        other = "treatment" if arm == "control" else "control"
+        for k in sorted(set(env[other]) - set(env[arm])):
+            if k in parent:
+                out.append(f"{arm} would inherit {k} from the shell (only --{other}-env sets it)")
+    return out
+
+
+def verdict_env(parent: Mapping[str, str], arm_env: dict[str, str]) -> dict[str, str]:
+    """The env that changes verdicts (:func:`benchmark.db.is_verdict_env`) one arm scans with."""
+    return {k: v for k, v in sorted({**parent, **arm_env}.items()) if is_verdict_env(k)}
+
+
 def _slug(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-") or "screen"
 
@@ -686,6 +744,14 @@ def main(
         raise click.UsageError("--simulate needs --control-runs and --treatment-runs")
     if treatment_runs and not simulate_mode:
         raise click.UsageError("--treatment-runs only applies with --simulate")
+    env = {"control": _parse_env(control_env), "treatment": _parse_env(treatment_env)}
+    scanned = ("treatment",) if control_runs else ("control", "treatment")
+    if not simulate_mode and (leaks := inherited_leaks(os.environ, env, scanned)):
+        raise click.UsageError(
+            "the shell exports env that only one arm sets, so the other arm would inherit "
+            "it:\n  " + "\n  ".join(leaks) + "\nSet it for both arms (--control-env and "
+            "--treatment-env) or unset it in the shell."
+        )
     units = read_units_file(units_file)
     if not units:
         raise click.UsageError(f"{units_file} lists no units")
@@ -762,7 +828,8 @@ def main(
             if control_runs
             else None,
             control_ids=control_ids,
-            env={"control": _parse_env(control_env), "treatment": _parse_env(treatment_env)},
+            env=env,
+            verdict_envs={arm: verdict_env(os.environ, env[arm]) for arm in scanned},
             z=z,
             min_batches=min_batches,
             n_tp=n_tp,
@@ -792,6 +859,7 @@ def _run_screen(
     control_runs: str | None,
     control_ids: list[str],
     env: dict[str, dict[str, str]],
+    verdict_envs: dict[str, dict[str, str]],
     z: float,
     min_batches: int,
     n_tp: int | None,
@@ -822,6 +890,7 @@ def _run_screen(
         "noise_floors": noise_source,
         "control_runs": control_runs,
         "env": env,
+        "verdict_env": verdict_envs,
         "batches": [],
         "looks": [],
         "warnings": [],
@@ -833,6 +902,9 @@ def _run_screen(
         tmp.write_text(json.dumps(manifest, indent=2) + "\n")
         tmp.replace(manifest_path)
 
+    for arm, arm_env in verdict_envs.items():
+        shown = ", ".join(f"{k}={v!r}" for k, v in arm_env.items()) or "(none)"
+        click.echo(f"{arm} env: {shown}")
     for k, b in enumerate(batches, 1):
         name = f"batch-{k:02d}.txt"
         (screen_dir / name).write_text("\n".join(b) + "\n")
@@ -906,6 +978,11 @@ def _run_screen(
         con = _open(db)
         try:
             c_ids = control_ids or batch_controls
+            if k == 1 and (why := identical_arms(con, c_ids, treatments[0])):
+                manifest["result"] = "IDENTICAL_ARMS"
+                manifest["warnings"].append(why)
+                save()
+                raise SystemExit(f"ERROR: {why}")
             look = judge(
                 unit_outcomes(con, c_ids, seen),
                 unit_outcomes(con, treatments, seen),

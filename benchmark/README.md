@@ -183,7 +183,14 @@ Options:
 - `--db`, `--units-file`, `--ref-run` (its `evaluation` rows give the strata), `--label` (names the screen dir and the
   scans' descriptions): required.
 - `--kind recall|fp` (default `recall`): `fp` uses the FP-reducing score, mirroring `arms --kind`.
-- `--treatment-env K=V`, `--control-env K=V`: env for the scans (repeatable).
+- `--treatment-env K=V`, `--control-env K=V`: env for the scans (repeatable), on top of the shell's env. The screen
+  refuses to start when the shell exports a key that only one arm sets, since the other arm would inherit it (export
+  the flag under test and the control runs the treatment too): set it for both arms or unset it. It prints each arm's
+  verdict env (`control env:` / `treatment env:`, the set `arms` shows) and records it in the manifest's
+  `verdict_env`. After batch 1 it stops (manifest `result` `IDENTICAL_ARMS`, no look judged) when the treatment run
+  recorded the same verdict env and the same clean git sha as every control run: the screen would test nothing and
+  could stop FUTILE on a candidate it never ran. A `-dirty` or unknown sha, or a run without `config_json`, is not
+  checked, since uncommitted `src` changes may be the candidate. For an A/A (null) check use `--simulate`.
 - `--control-runs`: reuse these same-day control runs (replicates by comma, unions by `+`) instead of scanning control
   per batch. Each replicate, as the union of its members, must cover every unit of the units file, and its members
   must not overlap; otherwise the screen refuses (in normal mode and with `--simulate`).
