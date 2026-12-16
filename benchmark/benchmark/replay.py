@@ -5,6 +5,9 @@ Reads a run's stored ``issues`` and ``components``, rescores every unit under a
 and writes the result as a **synthetic run** in the same DB so ``report``,
 ``health`` and ``arms`` work on it unchanged. No scans, no LLM calls.
 
+The source must store raw scores, i.e. have been decided at upstream's cut of 51: a run whose
+scores were clamped at another cut or by a gate is refused (:func:`clamped_scores_reason`).
+
 Usage:
     replay DB RUN --policy '{"gate_rules": ["SSD-", "P2"]}' --description "SSD/P2 gate"
 """
@@ -13,6 +16,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 import uuid
 from collections import defaultdict
 from collections.abc import Collection
@@ -23,7 +27,7 @@ from typing import Literal
 import click
 
 from .config import MALICIOUS_RECOMMENDATION
-from .db import open_db, resolve_run_id
+from .db import column_or_null, open_db, resolve_run_id
 
 # Mirrors src/skillspector/nodes/report.py `_SEVERITY_POINTS`, `_DIMINISHING_WEIGHTS`,
 # `_MAX_OCCURRENCES_PER_RULE`, `_RISK_SEVERITY_BANDS`, `_RISK_RECOMMENDATION` and the
@@ -259,6 +263,89 @@ def _require_tags(con, src_run: str) -> None:
         )
 
 
+# Scanner shas whose default block threshold was 49, not 51: 4e6863d1 made 49 the default and
+# 525a426f restored 51. A run on a sha that has the first but not the second stored scores
+# clamped at 49 with no SKILLSPECTOR_EXA_BLOCK_THRESHOLD set.
+_DEFAULT_49_FROM, _DEFAULT_49_UNTIL = "4e6863d1", "525a426f"
+
+
+def _git_is_ancestor(commit: str, sha: str) -> bool | None:
+    """Whether ``commit`` is an ancestor of ``sha`` in this repo; None if git cannot tell."""
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    try:
+        rc = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", commit, sha],
+            capture_output=True, timeout=30,
+        ).returncode  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: True, 1: False}.get(rc)  # other codes: unknown commit, not a repo
+
+
+def _explicit_cut(raw: str | None) -> int | None:
+    """The cut a ``SKILLSPECTOR_EXA_BLOCK_THRESHOLD`` value sets; None: the scanner's default.
+
+    Mirrors ``_score_patches.block_threshold``: unset, blank or a non-integer (ignored with
+    a warning) leave the default in force.
+    """
+    try:
+        return int((raw or "").strip())
+    except ValueError:
+        return None
+
+
+def clamped_scores_reason(con, run_id: str) -> str | None:
+    """Why ``run_id``'s stored ``risk_score`` is clamped rather than raw, or None.
+
+    Away from upstream's cut of 51, the scanner (``_score_patches._apply_threshold``) and
+    :func:`decide` store ``max(score, 51)`` on a block and ``min(score, 50)`` otherwise, and
+    a gate hit stores ``max(score, 51)``. Read back as a raw score, a unit in the clamped
+    band gets the wrong verdict. Known from ``runs.config_json``: a replay under a non-51
+    threshold or gate rules; a scan with ``SKILLSPECTOR_EXA_BLOCK_THRESHOLD`` other than 51,
+    with ``SKILLSPECTOR_EXA_SEMANTIC_GATE`` on, or on a sha whose default threshold was 49.
+    A run without ``config_json`` predates every clamping knob.
+    """
+    row = con.execute(
+        f"SELECT {column_or_null(con, 'runs', 'config_json')} FROM runs WHERE run_id = ?",
+        [run_id],
+    ).fetchone()
+    cfg = json.loads(row[0]) if row and row[0] else {}
+    if "replay_of" in cfg:
+        pol = cfg.get("policy") or {}
+        if pol.get("threshold", GATE_MIN_SCORE) != GATE_MIN_SCORE or pol.get("gate_rules"):
+            return (
+                f"run {run_id} is a replay of {cfg['replay_of']} under threshold "
+                f"{pol.get('threshold')} and gate rules {pol.get('gate_rules') or []}, so its "
+                f"stored scores may be clamped; replay {cfg['replay_of']} instead"
+            )
+        return None
+    env = cfg.get("env") or {}
+    cut = _explicit_cut(env.get("SKILLSPECTOR_EXA_BLOCK_THRESHOLD"))
+    if cut is not None and cut != GATE_MIN_SCORE:
+        return (
+            f"run {run_id} was scanned with SKILLSPECTOR_EXA_BLOCK_THRESHOLD={cut}, "
+            "so its stored scores are clamped at that cut"
+        )
+    gate = (env.get("SKILLSPECTOR_EXA_SEMANTIC_GATE") or "").strip().lower()
+    if gate not in ("", "off"):
+        return (
+            f"run {run_id} was scanned with SKILLSPECTOR_EXA_SEMANTIC_GATE={gate}, so a gate "
+            "hit's stored score is clamped to at least 51"
+        )
+    sha = (cfg.get("git_sha") or "").removesuffix("-dirty")
+    if (
+        sha
+        and cut is None
+        and _git_is_ancestor(_DEFAULT_49_FROM, sha)
+        and _git_is_ancestor(_DEFAULT_49_UNTIL, sha) is False
+    ):
+        return (
+            f"run {run_id} was scanned at {sha}, when the block threshold defaulted to 49 "
+            f"({_DEFAULT_49_FROM}..{_DEFAULT_49_UNTIL}), so its stored scores are clamped"
+        )
+    return None
+
+
 def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
     """Write ``src_run`` re-decided under ``policy`` as a new run; return its run id.
 
@@ -273,6 +360,8 @@ def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
     ).fetchone()
     if src is None:
         raise SystemExit(f"run id {src_run!r} not found")
+    if reason := clamped_scores_reason(con, src_run):
+        raise SystemExit(f"refusing to replay: {reason}; replay needs raw scores (cut 51)")
     if policy.gate_mode == "confirmed" and policy.gate_rules:
         _require_tags(con, src_run)
 

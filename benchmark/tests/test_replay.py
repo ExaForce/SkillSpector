@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import pathlib
 import shutil
+from dataclasses import asdict
 
 import pytest
 from test_db import _fresh_db
@@ -444,3 +445,100 @@ def test_replay_fidelity_on_seed_db(tmp_path):
             for r in (SEED_RUN, new)
         )
         assert n_src == n_new
+
+
+# --- PR #21 review: a source with clamped stored scores ------------------------------------
+
+
+def _set_config(con, run_id, cfg):
+    con.execute(
+        "UPDATE runs SET config_json = ? WHERE run_id = ?",
+        [None if cfg is None else json.dumps(cfg), run_id],
+    )
+
+
+def _gate_replay(threshold, gate_rules=()):
+    return {"replay_of": "orig", "policy": {**asdict(Policy()), "threshold": threshold,
+                                            "gate_rules": list(gate_rules)}}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("cfg", "why"),
+    [
+        ({"git_sha": "x", "env": {"SKILLSPECTOR_EXA_BLOCK_THRESHOLD": "49"}}, "THRESHOLD=49"),
+        ({"git_sha": "x", "env": {"SKILLSPECTOR_EXA_BLOCK_THRESHOLD": " 55 "}}, "THRESHOLD=55"),
+        ({"git_sha": "x", "env": {"SKILLSPECTOR_EXA_SEMANTIC_GATE": "confirmed"}}, "SEMANTIC_GATE"),
+        (_gate_replay(49), "replay of orig"),
+        (_gate_replay(51, ["SSD-1"]), "replay of orig"),
+    ],
+)
+def test_replay_refuses_a_source_with_clamped_scores(cfg, why):
+    # The review's example: scanned at T=49, a raw 49 was stored as 51. Replayed at 51 the
+    # stored 51 comes back unchanged and blocks; the unit must not block at 51.
+    con = _fresh_db()
+    _src_run(con)
+    _add_unit(con, "src", "u", truth=False, score=51, findings=[_f("SSD-1", "HIGH")])
+    _set_config(con, "src", cfg)
+    with pytest.raises(SystemExit, match=why):
+        replay_run(con, "src", Policy(), "from clamped")
+    assert con.execute("SELECT count(*) FROM runs").fetchone()[0] == 1  # nothing written
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        None,  # recorded before config_json (and before any clamping knob)
+        {"git_sha": "x", "env": {}},
+        {"git_sha": "x", "env": {"SKILLSPECTOR_EXA_BLOCK_THRESHOLD": "51"}},
+        {"git_sha": "x", "env": {"SKILLSPECTOR_EXA_BLOCK_THRESHOLD": "  "}},  # unset
+        {"git_sha": "x", "env": {"SKILLSPECTOR_EXA_BLOCK_THRESHOLD": "abc"}},  # ignored: 51
+        {"git_sha": "x", "env": {"SKILLSPECTOR_EXA_SEMANTIC_GATE": "off"}},
+        _gate_replay(51),
+    ],
+)
+def test_replay_accepts_a_source_at_the_upstream_cut(cfg):
+    con = _fresh_db()
+    _src_run(con)
+    _add_unit(con, "src", "u", truth=False, score=40, findings=[_f("SSD-1", "HIGH")])
+    _set_config(con, "src", cfg)
+    replay_run(con, "src", Policy(), "from unclamped")
+
+
+def _git_has(sha: str) -> bool:
+    import subprocess
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    return (
+        subprocess.run(
+            ["git", "-C", str(root), "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True
+        ).returncode
+        == 0
+    )
+
+
+@pytest.mark.skipif(
+    not (_git_has("4e6863d1") and _git_has("525a426f")), reason="needs the fork's git history"
+)
+@pytest.mark.parametrize(
+    ("sha", "threshold", "refused"),
+    [
+        ("4e6863d1", None, True),  # made 49 the default
+        ("4e6863d1", " ", True),  # blank: the default (49) applied
+        ("4e6863d1", "51", False),  # set explicitly: no clamping
+        ("c6fa968c-dirty", None, True),  # a P7 run, recorded with no threshold env set
+        ("525a426f", None, False),  # restored 51
+        ("c0e4ccaa", None, False),  # before 4e6863d1
+        ("unknown", None, False),  # cannot tell: not refused
+    ],
+)
+def test_replay_refuses_a_scan_from_the_default_49_window(sha, threshold, refused):
+    con = _fresh_db()
+    _src_run(con)
+    _add_unit(con, "src", "u", truth=False, score=51, findings=[_f("SSD-1", "HIGH")])
+    env = {} if threshold is None else {"SKILLSPECTOR_EXA_BLOCK_THRESHOLD": threshold}
+    _set_config(con, "src", {"git_sha": sha, "env": env})
+    if refused:
+        with pytest.raises(SystemExit, match="defaulted to 49"):
+            replay_run(con, "src", Policy(), "x")
+    else:
+        replay_run(con, "src", Policy(), "x")

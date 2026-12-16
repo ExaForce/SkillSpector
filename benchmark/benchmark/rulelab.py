@@ -24,7 +24,9 @@ The same replay is reported for benign TN units (TN -> FP). FN matches that alre
 HIGH/CRITICAL issue are reported as information only (the original third bar, replaced).
 The rule severities come from the patterns module's ``SEVERITY`` dict.
 
-The CLI opens the DB read-only.
+The CLI opens the DB read-only. It refuses a run whose stored scores are clamped (a non-51
+threshold or a gate; ``replay.clamped_scores_reason``), since the replay reads ``risk_score``
+as the raw score.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from skillspector.nodes.report import _SEVERITY_POINTS
 
 from .dataset_handler.malskillbench import MalSkillBenchHandler
 from .models import Unit
+from .replay import clamped_scores_reason
 from .report.query import one, rows
 
 # Mirrors ``skillspector.exaforce._lure_rules`` (a test keeps the constants and the regex
@@ -346,6 +349,9 @@ def main(db_path, run, patterns_module, dataset, output, matched_out):
         )
         if not dataset:
             raise click.ClickException(f"run {run} not found in {db_path} or has no dataset_path")
+        if reason := clamped_scores_reason(con, run):
+            # flips() reads risk_score as the raw score against upstream's cut
+            raise click.ClickException(f"{reason}; rulelab needs raw scores (cut 51)")
         meta = {
             r["unit_path"]: r
             for r in rows(
