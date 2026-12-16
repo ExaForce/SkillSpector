@@ -61,3 +61,53 @@ def test_delete_runs_noop_on_empty_id_list():
     _seed_run(con, "x")
     delete_runs(con, [])
     assert con.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+
+
+def test_open_db_adds_llm_call_columns_to_an_older_db(tmp_path):
+    from benchmark.db import open_db
+
+    path = tmp_path / "old.duckdb"
+    con = duckdb.connect(str(path))
+    con.execute(_SCHEMA)
+    for col in ("llm_calls_attempted", "llm_calls_succeeded"):
+        con.execute(f"ALTER TABLE classifications DROP COLUMN {col}")
+    con.execute(_EVAL_VIEW)
+    cols = {r[0] for r in con.execute("DESCRIBE classifications").fetchall()}
+    assert not cols & {"llm_calls_attempted", "llm_calls_succeeded"}
+    con.close()
+
+    con, _, _ = open_db(path, None)
+    cols = {r[0] for r in con.execute("DESCRIBE classifications").fetchall()}
+    assert {"llm_calls_attempted", "llm_calls_succeeded"} <= cols
+
+
+def _classify(con, run_id, unit, status, attempted, succeeded):
+    con.execute(
+        "INSERT INTO classifications (run_id, unit_path, status, llm_calls_attempted, "
+        "llm_calls_succeeded) VALUES (?, ?, ?, ?, ?)",
+        [run_id, unit, status, attempted, succeeded],
+    )
+
+
+def test_print_summary_reports_lost_llm_calls_as_rates(capsys):
+    from benchmark.db import print_summary
+
+    con = _fresh_db()
+    _classify(con, "r", "a", "LLM", 10, 10)
+    _classify(con, "r", "b", "LLM", 10, 8)
+    _classify(con, "r", "c", "LLM", 20, 20)
+    _classify(con, "r", "d", "Error", None, None)
+    print_summary(con, "r")
+    out = capsys.readouterr().out
+    assert "2/40 calls (5.0%)" in out
+    assert "1/3 scans (33.3%)" in out
+    assert "1 errored/timed-out scans not counted" in out
+
+
+def test_print_summary_is_quiet_when_no_calls_were_lost(capsys):
+    from benchmark.db import print_summary
+
+    con = _fresh_db()
+    _classify(con, "r", "a", "LLM", 10, 10)
+    print_summary(con, "r")
+    assert "lost LLM calls" not in capsys.readouterr().out
