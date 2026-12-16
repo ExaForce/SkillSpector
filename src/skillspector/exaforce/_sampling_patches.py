@@ -29,13 +29,26 @@ the corruption grows with findings per response (0 % at 1-2 findings, ~3 % at
 4+), i.e. it is worst on exactly the files with the most to report.
 
 Set ``SKILLSPECTOR_FREQUENCY_PENALTY`` to override; ``0`` disables the patch.
+
+Temperature: upstream never sets one, so every call runs at the endpoint's default. Measured
+on nemotron, per-unit EXA-OI verdicts at that default flip between identical runs often
+enough to swamp prompt changes. ``SKILLSPECTOR_TEMPERATURE`` sets it for every chat model
+(unset = endpoint default, i.e. no change); an analyzer may set its own with
+:func:`set_temperature`, which wins over the global value. Values a provider would reject
+with a 400, failing every batch, are never sent: OpenAI reasoning models (o-series, non-chat
+gpt-5) get no temperature, and Anthropic and Bedrock Converse models are clamped to [0, 1].
 """
 
 from __future__ import annotations
 
+import math
 import os
+import re
 
+from langchain_anthropic import ChatAnthropic
+from langchain_aws import ChatBedrockConverse
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai.chat_models.base import BaseChatOpenAI
 
 import skillspector.llm_analyzer_base as llm_base
 import skillspector.llm_utils as llm_utils
@@ -68,12 +81,117 @@ def resolve_frequency_penalty() -> float | None:
             DEFAULT_FREQUENCY_PENALTY,
         )
         return DEFAULT_FREQUENCY_PENALTY
+    if not math.isfinite(value):
+        logger.warning(
+            "%s=%r is not finite — using the default %s.",
+            ENV_VAR,
+            raw,
+            DEFAULT_FREQUENCY_PENALTY,
+        )
+        return DEFAULT_FREQUENCY_PENALTY
     if value == 0.0:
         return None
     clamped = min(max(value, _MIN), _MAX)
     if clamped != value:
         logger.warning("%s=%s is out of range — clamped to %s.", ENV_VAR, value, clamped)
     return clamped
+
+
+TEMPERATURE_ENV_VAR = "SKILLSPECTOR_TEMPERATURE"
+_TEMP_MIN, _TEMP_MAX = 0.0, 2.0
+# Anthropic (direct or through Bedrock) and the other Bedrock Converse models accept [0, 1].
+_UNIT_RANGE_MODELS = (ChatAnthropic, ChatBedrockConverse)
+# OpenAI reasoning models reject any temperature but 1: o-series and gpt-5 except the -chat
+# variants. A provider prefix such as bedrock-mantle's ``openai.gpt-5.6-luna`` is allowed.
+_OPENAI_REASONING_MODEL = re.compile(r"(?:^|[./])(?:o\d+(?:-|$)|gpt-5)")
+_warned: set[tuple[str, str]] = set()
+
+
+def _warn_once(key: tuple[str, str], msg: str, *args: object) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        logger.warning(msg, *args)
+
+
+def _rejects_temperature(model: BaseChatModel) -> bool:
+    """True for OpenAI reasoning models, which answer 400 to a temperature other than 1.
+
+    Mirrors ``ChatOpenAI.validate_temperature``, which drops the value at construction but
+    does not run when the field is assigned afterwards, as here; unlike it, this also
+    matches o-series names and provider-prefixed names.
+    """
+    if not isinstance(model, BaseChatOpenAI):
+        return False
+    name = (model.model_name or "").lower()
+    if "chat" in name or not _OPENAI_REASONING_MODEL.search(name):
+        return False
+    effort = model.reasoning_effort or (model.reasoning or {}).get("effort")
+    return effort != "none"
+
+
+def parse_temperature(raw: str | None, source: str) -> float | None:
+    """Parse a temperature setting; ``None``/blank means "leave the endpoint default"."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number — leaving temperature unset.", source, raw)
+        return None
+    if not math.isfinite(value):
+        logger.warning("%s=%r is not finite — leaving temperature unset.", source, raw)
+        return None
+    clamped = min(max(value, _TEMP_MIN), _TEMP_MAX)
+    if clamped != value:
+        logger.warning("%s=%s is out of range — clamped to %s.", source, value, clamped)
+    return clamped
+
+
+def set_temperature(model: object, value: float | None, *, override: bool = True) -> object:
+    """Set ``temperature`` on *model* when it has such a field.
+
+    A structured-output runnable built from *model* keeps a reference to the same object
+    and reads the field at request time, so setting it after ``with_structured_output``
+    still takes effect. With ``override=False`` an existing value is kept.
+
+    A value the provider would reject is not sent as is: a non-finite value or an OpenAI
+    reasoning model leaves the model untouched, and Anthropic and Bedrock Converse models
+    are clamped to 1.
+    """
+    if value is None or not isinstance(model, BaseChatModel):
+        return model
+    if "temperature" not in type(model).model_fields:
+        return model
+    if not override and model.temperature is not None:  # type: ignore[attr-defined]
+        return model
+    kind = type(model).__name__
+    if not math.isfinite(value):
+        _warn_once((kind, "nan"), "temperature=%s is not finite — not applied to %s.", value, kind)
+        return model
+    if _rejects_temperature(model):
+        name = model.model_name  # type: ignore[attr-defined]
+        _warn_once(
+            (kind, name),
+            "%s accepts no temperature but 1 — leaving the endpoint default.",
+            name,
+        )
+        return model
+    if isinstance(model, _UNIT_RANGE_MODELS) and value > 1.0:
+        _warn_once((kind, "max"), "temperature=%s is above 1 for %s — clamped to 1.", value, kind)
+        value = 1.0
+    model.temperature = value  # type: ignore[attr-defined]
+    logger.debug("Applied temperature=%s to %s", value, type(model).__name__)
+    return model
+
+
+def _with_temperature(model: object) -> object:
+    value = parse_temperature(os.environ.get(TEMPERATURE_ENV_VAR), TEMPERATURE_ENV_VAR)
+    return set_temperature(model, value, override=False)
+
+
+def _with_sampling(model: object) -> object:
+    return _with_temperature(_with_frequency_penalty(model))
 
 
 def _with_frequency_penalty(model: object) -> object:
@@ -105,6 +223,6 @@ def apply() -> None:
         wrap_module_callable(
             module,
             "get_chat_model",
-            _with_frequency_penalty,
+            _with_sampling,
             expected_params=("model",),
         )
