@@ -149,3 +149,22 @@ def test_cli_core_and_splits(tmp_path):
     lines = splits.read_text().splitlines()
     assert "Skills/b/fp0\tdev" in lines
     assert any(line.endswith("\tholdout") for line in lines)
+
+
+def test_build_core_tolerates_duplicate_unit_rows(tmp_path):
+    # PR #21 review: before record_result was atomic, a crash between the units and the
+    # classifications insert left an orphan units row; the resume added a second one, so
+    # `evaluation` returns the unit twice. Taking every TN must not over-allocate a stratum.
+    con, labels = _world(tmp_path, n_tn=4)
+    for i in range(4):
+        con.execute(
+            "INSERT INTO units (run_id, unit_path, corpus, is_malicious) VALUES (?, ?, ?, FALSE)",
+            [RUN, f"Skills/b/tn{i:03d}", "benign" if i % 2 else "other"],
+        )
+    (tmp_path / "clean").mkdir()
+    clean_con, _ = _world(tmp_path / "clean", n_tn=4)
+    core = build_core(con, RUN, labels, n_tn=8)
+    tns = [u for u in core if "/tn" in u]
+    assert tns == [f"Skills/b/tn{i:03d}" for i in range(4)]
+    # Same sample as a DB without the duplicates.
+    assert core == build_core(clean_con, RUN, labels, n_tn=8)

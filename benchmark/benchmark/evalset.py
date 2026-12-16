@@ -75,10 +75,13 @@ def _sample_tns(con, run_id: str, n_tn: int, seed: int) -> list[str]:
             [run_id],
         )
     }
-    strata: dict[tuple[str, str], list[str]] = {}
+    # A set per stratum: a DB recorded before record_result was atomic can hold a unit's
+    # units row twice, and `evaluation` then returns the unit twice. Counting duplicates
+    # would allocate more than the stratum's distinct units, and random.sample raises.
+    strata: dict[tuple[str, str], set[str]] = {}
     for r in tns:
         key = (r["corpus"] or "", _size_bucket(counts.get(r["unit_path"])))
-        strata.setdefault(key, []).append(r["unit_path"])
+        strata.setdefault(key, set()).add(r["unit_path"])
     sizes = {
         k: (len(v), OVERSAMPLE_WEIGHT if k[1] in OVERSAMPLED_BUCKETS else 1)
         for k, v in strata.items()
@@ -87,7 +90,7 @@ def _sample_tns(con, run_id: str, n_tn: int, seed: int) -> list[str]:
     rng = random.Random(seed)
     picked: list[str] = []
     for key in sorted(strata):
-        picked += rng.sample(sorted(set(strata[key])), alloc[key])
+        picked += rng.sample(sorted(strata[key]), alloc[key])
     return picked
 
 
