@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from benchmark import config
@@ -110,3 +112,47 @@ def test_default_workers_uses_the_cpus_this_process_may_run_on(monkeypatch):
     monkeypatch.setattr(config.os, "process_cpu_count", lambda: 2, raising=False)
     monkeypatch.setattr(config.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
     assert config.default_workers(use_llm=False) == 2
+
+
+def test_base_url_by_model(monkeypatch):
+    monkeypatch.delenv("BEDROCK_BASE_URL", raising=False)
+    assert config.bedrock_base_url("us-east-1", "google.gemma-4-31b").endswith("/openai/v1")
+    assert config.bedrock_base_url("us-east-1", "openai.gpt-5.6").endswith("/openai/v1")
+    nemo = config.bedrock_base_url("us-east-1", "nvidia.nemotron-super-3-120b")
+    assert nemo == "https://bedrock-mantle.us-east-1.api.aws/v1"
+    assert config.bedrock_base_url("us-east-1") == nemo
+    monkeypatch.setenv("BEDROCK_BASE_URL", "https://x/y")
+    assert config.bedrock_base_url("us-east-1", "google.gemma-4-31b") == "https://x/y"
+
+
+def test_default_model_is_gemma():
+    assert config.MODEL_ID == "google.gemma-4-31b"
+
+
+def test_configure_run_sets_verifier_url_and_model_url(monkeypatch):
+    class _M:
+        def clear_abort(self):
+            pass
+
+        def token(self):
+            return "t"
+
+    for k in ("SKILLSPECTOR_PROVIDER", "MODEL_OVERRIDE", "AGENTGUARD_MODEL_ID", "BEDROCK_BASE_URL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("SKILLSPECTOR_EXA_VERIFIER_BASE_URL", raising=False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setattr(config, "token_manager", lambda region: _M())
+    for k in ("SKILLSPECTOR_PROVIDER", "SKILLSPECTOR_MODEL", "OPENAI_BASE_URL"):
+        monkeypatch.setenv(k, "x")
+        monkeypatch.delenv(k)
+    _, _, model, _ = config.configure_run(False, 10.0)
+    try:
+        assert model == "google.gemma-4-31b"
+        assert os.environ["OPENAI_BASE_URL"].endswith("/openai/v1")
+        assert os.environ["SKILLSPECTOR_EXA_VERIFIER_BASE_URL"] == (
+            "https://bedrock-mantle.us-east-1.api.aws/openai/v1"
+        )
+    finally:
+        for k in ("SKILLSPECTOR_PROVIDER", "SKILLSPECTOR_MODEL", "OPENAI_BASE_URL",
+                  "SKILLSPECTOR_EXA_VERIFIER_BASE_URL"):  # fmt: skip
+            os.environ.pop(k, None)

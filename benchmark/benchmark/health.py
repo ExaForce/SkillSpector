@@ -8,6 +8,7 @@ from .db import column_or_null
 
 MAX_DROPPED_FRACTION = 0.10
 MAX_ERROR_FRACTION = 0.01
+MAX_VERIFIER_ERROR_FRACTION = 0.05
 MIN_MEDIAN_RUN_TIME = 3.0
 SEMANTIC_PREFIXES = ("SSD-", "SDI-", "SQP-")
 
@@ -72,6 +73,19 @@ def check_health_pooled(con, run_ids: list[str]) -> list[str]:
         problems.append(
             f"ERROR outcomes in {errors / total:.1%} of scans ({errors}/{total})"
             f" > {MAX_ERROR_FRACTION:.0%}"
+        )
+
+    vstatus = column_or_null(con, "classifications", "verifier_status")
+    verified, verr = con.execute(
+        f"SELECT count(*) FILTER (WHERE {vstatus} IN ('ok', 'refused', 'error')),"
+        f" count(*) FILTER (WHERE {vstatus} = 'error')"
+        f" FROM classifications WHERE run_id IN ({marks})",
+        run_ids,
+    ).fetchone()
+    if verified and verr / verified > MAX_VERIFIER_ERROR_FRACTION:
+        problems.append(
+            f"verifier errors in {verr / verified:.1%} of verified scans ({verr}/{verified})"
+            f" > {MAX_VERIFIER_ERROR_FRACTION:.0%}"
         )
 
     if use_llm and run_times_n > 0 and median < MIN_MEDIAN_RUN_TIME:

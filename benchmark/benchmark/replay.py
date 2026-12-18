@@ -63,6 +63,8 @@ _CLASSIFICATION_COLUMNS = {
     "num_issues": "INTEGER",
     "llm_calls_attempted": "INTEGER",
     "llm_calls_succeeded": "INTEGER",
+    "verifier_status": "VARCHAR",
+    "verifier_dropped": "INTEGER",
 }
 REPLAY_STATUS = "Replay"
 GATE_MIN_SCORE = 51  # P1: a gate hit scores max(score, 51), the HIGH band floor
@@ -396,10 +398,11 @@ def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
     rows = []
     for (
         unit, classification, is_malicious, risk_score, risk_severity,
-        run_time, status, error, num_issues, attempted, succeeded,
+        run_time, status, error, num_issues, attempted, succeeded, v_status, v_dropped,
     ) in con.execute(
         "SELECT unit_path, classification, is_malicious, risk_score, risk_severity, run_time, "
-        "status, error, num_issues, llm_calls_attempted, llm_calls_succeeded "
+        "status, error, num_issues, llm_calls_attempted, llm_calls_succeeded, "
+        "verifier_status, verifier_dropped "
         "FROM classifications WHERE run_id = ?",
         [src_run],
     ).fetchall():  # fmt: skip
@@ -421,7 +424,7 @@ def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
             )  # fmt: skip
         rows.append(dict(zip(_CLASSIFICATION_COLUMNS, (
             new_run, unit, classification, is_malicious, risk_score, risk_severity,
-            run_time, status, error, num_issues, attempted, succeeded,
+            run_time, status, error, num_issues, attempted, succeeded, v_status, v_dropped,
         ), strict=True)))  # fmt: skip
 
     now = datetime.now(UTC)

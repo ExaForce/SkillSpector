@@ -11,7 +11,9 @@ from .auth import token_manager
 BEDROCK_BASE_URL_TEMPLATE = "https://bedrock-mantle.{region}.api.aws/v1"
 BEDROCK_REGION = "us-east-2"
 PROVIDER = "openai"
-MODEL_ID = "nvidia.nemotron-super-3-120b"
+MODEL_ID = "google.gemma-4-31b"
+# Models bedrock-mantle serves only under the /openai/v1 route (nemotron uses /v1).
+OPENAI_V1_PREFIXES = ("google.gemma-4", "openai.gpt-5", "xai.")
 SCAN_TIMEOUT_SECONDS = 300
 
 # Auto --workers sizing, measured 2026-10-26 on a 48 GB / 16-core Mac: 96 workers use
@@ -88,14 +90,18 @@ def _usable_cpus() -> int:
     return cpus
 
 
-def bedrock_base_url(region: str) -> str:
+def bedrock_base_url(region: str, model: str = "") -> str:
     """Bedrock endpoint for ``region`` (keeps the URL in sync with an
     ``AWS_REGION`` override, which also drives the minted token's region).
 
     An explicit ``BEDROCK_BASE_URL`` env var wins as an escape hatch, for a
     region whose host doesn't follow the ``bedrock-mantle.<region>`` pattern.
     """
-    return os.environ.get("BEDROCK_BASE_URL") or BEDROCK_BASE_URL_TEMPLATE.format(region=region)
+    if env := os.environ.get("BEDROCK_BASE_URL"):
+        return env
+    if model.startswith(OPENAI_V1_PREFIXES):
+        return f"https://bedrock-mantle.{region}.api.aws/openai/v1"
+    return BEDROCK_BASE_URL_TEMPLATE.format(region=region)
 
 
 def configure_run(no_llm: bool, timeout: float) -> tuple[dict, str, str, str]:
@@ -138,6 +144,10 @@ def configure_run(no_llm: bool, timeout: float) -> tuple[dict, str, str, str]:
         ) from e
     os.environ["SKILLSPECTOR_PROVIDER"] = PROVIDER
     os.environ["SKILLSPECTOR_MODEL"] = model
-    os.environ["OPENAI_BASE_URL"] = bedrock_base_url(region)
+    os.environ["OPENAI_BASE_URL"] = bedrock_base_url(region, model)
+    # The Terra verifier is served only under /openai/v1, whatever the first-pass model is.
+    os.environ.setdefault(
+        "SKILLSPECTOR_EXA_VERIFIER_BASE_URL", f"https://bedrock-mantle.{region}.api.aws/openai/v1"
+    )
     cfg.update(mint_bedrock=True, region=region)
     return cfg, PROVIDER, model, region

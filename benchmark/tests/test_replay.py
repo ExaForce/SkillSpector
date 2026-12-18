@@ -542,3 +542,14 @@ def test_replay_refuses_a_scan_from_the_default_49_window(sha, threshold, refuse
             replay_run(con, "src", Policy(), "x")
     else:
         replay_run(con, "src", Policy(), "x")
+
+
+def test_replay_copies_verifier_columns():
+    con = _fresh_db()
+    _src_run(con)
+    _add_unit(con, "src", "u1", truth=True, score=60, findings=[_f("SC1", "HIGH")])
+    con.execute("UPDATE classifications SET verifier_status = 'ok', verifier_dropped = 3")
+    new = replay_run(con, "src", Policy(), "d")
+    assert con.execute(
+        "SELECT verifier_status, verifier_dropped FROM classifications WHERE run_id = ?", [new]
+    ).fetchone() == ("ok", 3)

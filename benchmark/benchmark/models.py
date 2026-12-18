@@ -56,6 +56,8 @@ class ScanResult:
     llm_available: bool = False
     llm_calls_attempted: int | None = None
     llm_calls_succeeded: int | None = None
+    verifier_status: str | None = None
+    verifier_dropped: int | None = None
     error_message: str | None = None
     issues: list[dict] = field(default_factory=list)
     components: list[dict] = field(default_factory=list)

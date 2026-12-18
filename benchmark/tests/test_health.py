@@ -163,3 +163,23 @@ def test_health_reads_a_db_recorded_before_llm_call_counts(tmp_path):
     result = CliRunner().invoke(main, [str(path), "r"])
     assert result.exit_code == 0, result.output
     assert "run r healthy" in result.output
+
+
+def _verifier_db(statuses):
+    con = _make_run(n=len(statuses))
+    for i, st in enumerate(statuses):
+        con.execute(
+            "UPDATE classifications SET verifier_status = ? WHERE unit_path = ?", [st, f"u{i}"]
+        )
+    return con
+
+
+def test_health_flags_verifier_errors():
+    con = _verifier_db(["error"] * 2 + ["ok"] * 8)
+    probs = check_health(con, "r")
+    assert "verifier errors in 20.0% of verified scans (2/10) > 5%" in probs
+    assert not any("verifier" in p for p in check_health(_verifier_db(["ok"] * 10), "r"))
+    assert not any("verifier" in p for p in check_health(_verifier_db([None] * 10), "r"))
+    # scans that were not verified do not dilute the fraction
+    mixed = _verifier_db(["error"] + ["not_blocked"] * 9)
+    assert any("(1/1)" in p for p in check_health(mixed, "r"))
