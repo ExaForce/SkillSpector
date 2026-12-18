@@ -337,3 +337,36 @@ def test_production_graph_report_node_is_the_wrapper(run_in_subprocess):
         """
     )
     assert out.split() == ["True", "True", "True"]
+
+
+def test_package_sent_to_terra_is_the_scans_own_scope(no_llm_graph, terra, tmp_path):
+    """Files the scanner leaves out of scope (hidden files, the selected baseline) never reach Terra."""
+    fake = terra(keep={"EXA-CH1", "EXA-LU1", "SC2", "TM2", "SSRF2"})
+    (tmp_path / ".env").write_text("AWS_SECRET_ACCESS_KEY=SECRET-ENV\n")
+    (tmp_path / ".netrc").write_text("machine x login u password SECRET-NETRC\n")
+    (tmp_path / ".npmrc").write_text("//registry.npmjs.org/:_authToken=SECRET-NPMRC\n")
+    (tmp_path / "skillspector-baseline.yaml").write_text("# SECRET-BASELINE\nrules: []\n")
+    (tmp_path / ".claude-settings.json").write_text('{"in": "scope-claude"}\n')
+    (tmp_path / ".gemini").mkdir()
+    (tmp_path / ".gemini" / "notes.md").write_text("scope-gemini\n")
+    _run(
+        no_llm_graph,
+        tmp_path,
+        baseline_path=str(tmp_path / "skillspector-baseline.yaml"),
+    )
+    user = fake.user_message()
+    assert "SECRET-" not in user
+    for name in (".env", ".netrc", ".npmrc", "skillspector-baseline.yaml"):
+        assert f'<file path="{name}">' not in user
+    assert "scope-claude" in user and "scope-gemini" in user
+
+
+def test_package_text_skips_hidden_files_like_the_scanner(tmp_path):
+    (tmp_path / "SKILL.md").write_text("skill\n")
+    (tmp_path / ".env").write_text("SECRET\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".npmrc").write_text("SECRET\n")
+    (tmp_path / ".claude.json").write_text("{}\n")
+    text, _dropped = _verifier.package_text(tmp_path)
+    assert "SECRET" not in text
+    assert 'path=".claude.json"' in text

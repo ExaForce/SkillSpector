@@ -16,8 +16,10 @@ Package text: ``SKILL.md`` first, then ``.md``/``.txt``/``.rst``, then the rest,
 binaries (NUL in the first 8 KiB, or invalid UTF-8 before the last 4 bytes; only those 8 KiB are read to
 decide) are dropped; PDFs go in as the ``pypdf`` text layer when importable, else are dropped; files that
 would push the total past ``CHAR_CAP`` characters are dropped. Files under a directory the scanner itself
-skips (upstream ``build_context._SKIP_DIRS``: ``.git``, ``node_modules``, ``.venv``, ...) are not part of
-the package; other hidden directories (``.gemini/``, ``.claude/``) are. Only when the whole package does
+skips (upstream ``build_context._SKIP_DIRS``: ``.git``, ``node_modules``, ``.venv``, ...) and hidden files
+other than ``.claude*`` (``.env``, ``.npmrc``, ...; upstream's ``HIDDEN_FILE`` rule) are not part of the
+package; other hidden directories (``.gemini/``, ``.claude/``) are. Given the scan's ``components``, the
+package is limited to them, which also leaves out the selected baseline file. Only when the whole package does
 not fit under the cap, the files that carry findings move up to right after ``SKILL.md``, so a large
 document cannot push the cited code out of Terra's view; a package that fits is sent in the offline
 order unchanged. The dropped paths are logged (count and the first 10) and returned on the result.
@@ -30,7 +32,12 @@ context-length errors do not trip it.
 
 ``SKILLSPECTOR_EXA_VERIFIER=off`` disables it; ``..._MODEL``, ``..._BASE_URL`` and ``..._TIMEOUT`` (seconds,
 default 120; a non-numeric or non-positive value means the default) override the model, endpoint and client
-timeout.
+timeout. Without ``..._BASE_URL`` the verifier uses only the key and endpoint the scanner's own provider
+already uses over the OpenAI wire (``openai``, ``nv_build``/``nv_inference``); under any other provider it
+is ``unavailable`` and sends nothing.
+
+Untrusted text (file bodies, paths, quotes) cannot open or close the prompt's ``<findings>``, ``<skill>``
+or ``<file>`` blocks: those tags are neutralised in it, and paths and locations are kept to one line.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import time
 import urllib.parse
 from collections.abc import Collection, Sequence
@@ -251,6 +259,25 @@ def rule_text(rule_id: str) -> tuple[str, str]:
     return p.PATTERN_NAMES.get(rule_id, rule_id), p.DEFAULT_EXPLANATIONS.get(rule_id, "")
 
 
+# The prompt's own structure: ``<findings>``, ``<skill>`` and ``<file path="...">`` blocks. Untrusted text
+# (package files, paths, quotes) must not open or close one, or it could move itself out of the untrusted
+# block and read as the operator's instructions. Only these tags are neutralised, so ordinary code
+# (``a < b``, HTML, XML) reaches Terra exactly as written.
+_STRUCTURE_TAG = re.compile(r"<(?=\s*/?\s*(?:file|skill|findings)\b)", re.IGNORECASE)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def _data(text: str) -> str:
+    """Untrusted multi-line text with the prompt's structural tags neutralised."""
+    return _STRUCTURE_TAG.sub("&lt;", text)
+
+
+def _one_line(text: str) -> str:
+    """An untrusted path or location as one line that cannot end an attribute or a tag."""
+    escaped = _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text).replace('"', "&quot;")
+    return _data(escaped)
+
+
 def is_text(path: pathlib.Path) -> bool:
     with path.open("rb") as fh:
         chunk = fh.read(SNIFF_BYTES)
@@ -263,22 +290,41 @@ def is_text(path: pathlib.Path) -> bool:
     return True
 
 
-def _package_files(root: pathlib.Path) -> list[pathlib.Path]:
-    """Every file under *root* outside the directories the scanner skips (dir symlinks not followed)."""
+def _hidden(filename: str) -> bool:
+    """Upstream ``build_context._walk_skill_files``' rule: a dotfile is out of scope unless ``.claude*``."""
+    return filename.startswith(".") and not filename.startswith(".claude")
+
+
+def _package_files(root: pathlib.Path, scope: Collection[str] | None = None) -> list[pathlib.Path]:
+    """The files under *root* the scanner itself scans (dir symlinks not followed).
+
+    Skips the directories and hidden files the scanner skips. *scope*, the scan's own ``components``
+    (relative POSIX paths, which also leave out the selected baseline file), narrows it further when given.
+    """
     if root.is_file():
         return [root]
+    allowed = None if scope is None else set(scope)
     files: list[pathlib.Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-        files.extend(p for p in (pathlib.Path(dirpath, f) for f in filenames) if p.is_file())
+        for f in filenames:
+            p = pathlib.Path(dirpath, f)
+            if _hidden(f) or not p.is_file():
+                continue
+            if allowed is not None and p.relative_to(root).as_posix() not in allowed:
+                continue
+            files.append(p)
     return files
 
 
-def package_text(root: pathlib.Path, priority: Collection[str] = ()) -> tuple[str, list[str]]:
+def package_text(
+    root: pathlib.Path, priority: Collection[str] = (), scope: Collection[str] | None = None
+) -> tuple[str, list[str]]:
     """The wrapped text of every readable file under *root* (a directory or a single file), plus dropped paths.
 
     *priority* holds relative paths of files that carry findings. It changes nothing when the whole package
-    fits under ``CHAR_CAP``; otherwise those files go right after ``SKILL.md``, ahead of the rest.
+    fits under ``CHAR_CAP``; otherwise those files go right after ``SKILL.md``, ahead of the rest. *scope*
+    limits the package to the scan's own components (see :func:`_package_files`).
     """
 
     def rel_of(p: pathlib.Path) -> str:
@@ -290,7 +336,7 @@ def package_text(root: pathlib.Path, priority: Collection[str] = ()) -> tuple[st
 
     entries: list[tuple[int, str, str, str]] = []  # (tier, rel, label, block), in the offline order
     dropped: list[str] = []
-    for p in sorted(_package_files(root), key=order):
+    for p in sorted(_package_files(root, scope), key=order):
         rel = label = rel_of(p)
         if p.suffix.lower() in DROP_EXT:
             dropped.append(rel)
@@ -309,7 +355,8 @@ def package_text(root: pathlib.Path, priority: Collection[str] = ()) -> tuple[st
         except Exception:
             dropped.append(label)
             continue
-        entries.append((order(p)[0], rel, label, f'<file path="{label}">\n{body}\n</file>\n'))
+        block = f'<file path="{_one_line(label)}">\n{_data(body)}\n</file>\n'
+        entries.append((order(p)[0], rel, label, block))
 
     if priority and sum(len(e[3]) for e in entries) > CHAR_CAP:
         wanted = set(priority)
@@ -330,14 +377,23 @@ def package_text(root: pathlib.Path, priority: Collection[str] = ()) -> tuple[st
 
 
 def cited_text(f: Finding, root: pathlib.Path, max_lines: int = 8, max_chars: int = 800) -> str:
-    """The raw text at a finding's location (no scanner interpretation), or "" if it can't be read."""
+    """The raw text at a finding's location (no scanner interpretation), or "" if it can't be read.
+
+    Lines are numbered the way the finding's analyzer numbered them: static rules count only ``"\\n"``
+    (``common.get_line_number``, the lure and credential rules), LLM analyzers number the file with
+    ``splitlines()`` (``llm_analyzer_base``). With ``splitlines()`` for both, a form feed or U+2028 above a
+    static finding would shift the quote onto harmless text.
+    """
+    from ._filter_patches import is_llm_finding
+
     if not f.file or not f.start_line:
         return ""
     path = root if root.is_file() else root / f.file
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
         return ""
+    lines = text.splitlines() if is_llm_finding(f) else text.split("\n")
     start = max(1, f.start_line)
     end = min(len(lines), max(start, f.end_line or start), start + max_lines - 1)
     return "\n".join(lines[start - 1 : end])[:max_chars]
@@ -347,14 +403,14 @@ def findings_text(findings: Sequence[Finding], root: pathlib.Path) -> str:
     lines = []
     for i, f in enumerate(findings, 1):
         title, desc = rule_text(f.rule_id)
-        loc = f.file or "(package)"
+        loc = _one_line(f.file) if f.file else "(package)"
         if f.start_line:
             loc += f":{f.start_line}" + (
                 f"-{f.end_line}" if f.end_line and f.end_line != f.start_line else ""
             )
         entry = f"[{i}] {f.rule_id} {title}. {desc} Location: {loc}"
         if quote := cited_text(f, root):
-            entry += "\n    Text at location:\n    > " + quote.replace("\n", "\n    > ")
+            entry += "\n    Text at location:\n    > " + _data(quote).replace("\n", "\n    > ")
         lines.append(entry)
     return "\n".join(lines)
 
@@ -375,19 +431,53 @@ def verifier_base_url(scanner_base_url: str | None) -> str | None:
     return scanner_base_url
 
 
+class NoVerifierRouteError(Exception):
+    """The scanner's provider gives the verifier no OpenAI-compatible endpoint it may send the package to."""
+
+
+# Providers whose scanner traffic already goes, with their own key, to an OpenAI-compatible endpoint
+# (they build ``chat_models.ChatOpenAI``). ``NvInferenceProvider`` is optional, so it is matched by name.
+_OPENAI_WIRE_PROVIDERS = frozenset({"OpenAIProvider", "NvBuildProvider", "NvInferenceProvider"})
+
+
+def _credentials() -> tuple[str, str | None]:
+    """The ``(api_key, base_url)`` the verifier may use, or raise :class:`NoVerifierRouteError`.
+
+    Only the key and endpoint the scanner itself already sends this package to over the OpenAI wire: the
+    active provider must be one that builds ``ChatOpenAI`` and be configured. Any other provider (Anthropic,
+    Bedrock, a CLI) would put its key on an OpenAI-style request, or send the package to an endpoint the
+    scan never used (the SDK default ``api.openai.com``), so the verifier is unavailable there unless
+    ``SKILLSPECTOR_EXA_VERIFIER_BASE_URL`` names an endpoint explicitly.
+    """
+    from skillspector.llm_utils import _resolve_llm_credentials
+    from skillspector.providers import get_active_provider
+
+    if os.environ.get(BASE_URL_ENV_VAR):
+        return _resolve_llm_credentials()
+    provider = get_active_provider()
+    name = type(provider).__name__
+    creds = provider.resolve_credentials() if name in _OPENAI_WIRE_PROVIDERS else None
+    if creds is None:
+        raise NoVerifierRouteError(
+            f"the scanner's provider ({name}) is not a configured OpenAI-compatible endpoint; "
+            f"set {BASE_URL_ENV_VAR} to verify through another endpoint"
+        )
+    return creds
+
+
 def make_client():
     """The raw OpenAI client of a ``chat_models.ChatOpenAI`` built for the verifier endpoint.
 
     Built through the provider module's ``ChatOpenAI`` symbol, read at call time, so a host that replaces
     it to attach auth (agentguard injects its bedrock-mantle bearer token and usage hooks that way, and hands
-    the scanner only a placeholder key) covers the verifier's calls too.
+    the scanner only a placeholder key) covers the verifier's calls too. Raises :class:`NoVerifierRouteError`
+    when the scanner's provider gives no endpoint the package may go to (see :func:`_credentials`).
     """
     from pydantic import SecretStr
 
-    from skillspector.llm_utils import _resolve_llm_credentials
     from skillspector.providers import chat_models
 
-    api_key, base_url = _resolve_llm_credentials()
+    api_key, base_url = _credentials()
     llm = chat_models.ChatOpenAI(
         model=os.environ.get(MODEL_ENV_VAR) or DEFAULT_MODEL,
         base_url=verifier_base_url(base_url),
@@ -408,7 +498,11 @@ def timeout() -> float:
 
 
 def verify(
-    findings: Sequence[Finding], root: pathlib.Path, *, client: Any | None = None
+    findings: Sequence[Finding],
+    root: pathlib.Path,
+    *,
+    client: Any | None = None,
+    scope: Collection[str] | None = None,
 ) -> VerifierResult:
     """Ask Terra which of *findings* are false positives. Never raises; failures keep every finding."""
     global _unavailable
@@ -426,7 +520,7 @@ def verify(
     model = os.environ.get(MODEL_ENV_VAR) or DEFAULT_MODEL
     cl = client
     try:
-        pkg, dropped_list = package_text(root, {f.file for f in findings if f.file})
+        pkg, dropped_list = package_text(root, {f.file for f in findings if f.file}, scope)
         dropped = tuple(dropped_list)
         if dropped:
             logger.info(
@@ -459,6 +553,9 @@ def verify(
             logger.warning("verifier error, keeping every finding: %s", msg)
             return done("error", {}, msg, *usage)
         return done("ok", fps, None, *usage)
+    except NoVerifierRouteError as e:
+        logger.warning("verifier unavailable, keeping every finding: %s", e)
+        return done("unavailable", {}, str(e))
     except Exception as e:  # fail closed
         msg = f"{type(e).__name__}: {str(e)[:300]}"
         if "cyber_policy" in msg:

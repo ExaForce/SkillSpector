@@ -80,7 +80,10 @@ def verified_report(
         selected = list(first["filtered_findings"])
         suppressed_ids = {sf.finding.finding_id for sf in first.get("suppressed_findings") or []}
         active = [f for f in selected if f.finding_id not in suppressed_ids]
-        result = _verifier.verify(active, pathlib.Path(state["skill_path"]))
+        scope = state.get("components")
+        result = _verifier.verify(
+            active, pathlib.Path(state["skill_path"]), scope=None if scope is None else list(scope)
+        )
         by_id = {f.finding_id: f for f in active}
         drops = {fid: reason for fid, reason in result.false_positives.items() if fid in by_id}
         if not drops:
