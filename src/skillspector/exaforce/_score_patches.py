@@ -15,6 +15,14 @@ can be flipped at runtime.
     integer outside 21-80 raises ``ValueError`` (logged first), because it would put the MEDIUM
     band below LOW.
 
+Gate rules: a fork rule can register itself with ``register_gate_rule``. While its predicate
+is true, a surviving HIGH or CRITICAL finding of that rule blocks the unit whatever the score:
+the score becomes ``max(score, 51)``, like replay's ``gate_rules`` in ``any`` mode. A lone HIGH
+finding scores about 22-25 points, so without a gate such a rule almost never changes a verdict.
+Registered: ``EXA-CH1`` (``_credential_rules``, whenever the rule is on) and ``SSD-5``
+(``_ssd_output_manipulation``, only with ``SKILLSPECTOR_EXA_SSD5_GATE=on``; the scanner-side
+form of the ``gemma-gate`` policy measured offline in the model-swap work).
+
 The semantics mirror ``benchmark/benchmark/replay.py`` (``decide``), which chose the threshold
 offline; ``benchmark/tests/test_replay_parity.py`` holds the two to the same verdicts.
 """
@@ -76,9 +84,46 @@ def _apply_threshold(score: int, band: str, recommendation: str, threshold: int)
     return clamped, new_band, report._RISK_RECOMMENDATION[new_band]
 
 
+_GATE_RULES: dict[str, Callable[[], bool]] = {}
+_GATE_SEVERITIES = frozenset({"HIGH", "CRITICAL"})
+
+
+def _always() -> bool:
+    return True
+
+
+def register_gate_rule(rule_id: str, enabled: Callable[[], bool] = _always) -> None:
+    """Make a surviving HIGH/CRITICAL finding of ``rule_id`` block the unit while ``enabled()``.
+
+    ``enabled`` is read on every scoring call, so a flag can be flipped at runtime. Idempotent:
+    re-registering replaces the predicate.
+    """
+    _GATE_RULES[rule_id] = enabled
+
+
+def _gate_hit(findings: Any) -> bool:
+    active = {rule for rule, enabled in _GATE_RULES.items() if enabled()}
+    if not active:
+        return False
+    for finding in findings or ():
+        if getattr(finding, "rule_id", None) not in active:
+            continue
+        severity = getattr(finding, "severity", None)
+        if str(getattr(severity, "value", severity) or "").upper() in _GATE_SEVERITIES:
+            return True
+    return False
+
+
 def _score_interceptor(original: Callable, args: tuple, kwargs: dict) -> Any:
     threshold = block_threshold()
     score, band, recommendation = original(*args, **kwargs)
+    findings = args[0] if args else kwargs.get("findings")
+    if _GATE_RULES and _gate_hit(findings):
+        # A gate hit blocks at any threshold (replay ``decide``: predicted = gated or score >= T).
+        if score >= HIGH_FLOOR:
+            return score, band, recommendation
+        band = _band(HIGH_FLOOR)
+        return HIGH_FLOOR, band, report._RISK_RECOMMENDATION[band]
     if threshold == HIGH_FLOOR:
         return score, band, recommendation
     return _apply_threshold(score, band, recommendation, threshold)

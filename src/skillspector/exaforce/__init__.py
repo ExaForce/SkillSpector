@@ -4,7 +4,7 @@
 Keeps fork behavior — pruning unused LLM structured-output keys and prompt text
 to shrink requests and reduce LLM timeouts, trusting the meta-analyzer LLM
 verdict over static severity, the block threshold on the risk score, and the
-lure-rule static analyzer and the flag-gated SSD-5 category — out of upstream-tracked source
+lure-rule and credential-handover static analyzers and the flag-gated SSD-5 category — out of upstream-tracked source
 files. All mutations are guarded: an upstream rename/rewrite raises ``PatchDriftError``
 at import time rather than silently going stale.
 """
@@ -12,6 +12,7 @@ at import time rather than silently going stale.
 from __future__ import annotations
 
 from . import (
+    _credential_rules,
     _filter_patches,
     _lure_rules,
     _prompt_patches,
@@ -35,5 +36,6 @@ def apply_patches() -> None:
     _filter_patches.apply()
     _score_patches.apply()
     _lure_rules.apply()
+    _credential_rules.apply()
     _ssd_output_manipulation.apply()
     _PATCHED = True

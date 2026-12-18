@@ -12,6 +12,11 @@ category needs no attack phrasing and is judged by its effect on the results, an
 ``SSD5_TAIL``, appended after the whole prompt, which scopes SSD's "static analyzers / residual
 gap" paragraph to SSD-1..4. Without them the category was almost never raised.
 
+``SKILLSPECTOR_EXA_SSD5_GATE=on`` (default off, independent of the category flag) makes any
+surviving HIGH/CRITICAL SSD-5 finding block the unit, through ``_score_patches.register_gate_rule``.
+That is the ``gemma-gate`` policy of the model-swap work, which until now existed only in the
+benchmark's ``replay``; ``benchmark/tests/test_replay_parity.py`` holds the two equal.
+
 Everything else about the analyzer stays upstream: per-file batches, its precision framing, and
 its findings, which carry the ``SSD-`` prefix and so count as LLM findings under the fork's
 semantic floor.
@@ -29,9 +34,11 @@ import os
 import skillspector.nodes.analyzers.semantic_security_discovery as ssd
 from skillspector.llm_analyzer_base import LLMAnalyzerBase
 
+from . import _score_patches
 from ._patchlib import PatchDriftError, intercept_method
 
 ENV_VAR = "SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION"
+GATE_ENV_VAR = "SKILLSPECTOR_EXA_SSD5_GATE"
 RULE_ID = "SSD-5"
 
 # Wording chosen on the dev split (variant v5).
@@ -99,6 +106,11 @@ def enabled() -> bool:
     return os.environ.get(ENV_VAR, "").strip().lower() == "on"
 
 
+def gate_enabled() -> bool:
+    """``SKILLSPECTOR_EXA_SSD5_GATE=on``: a HIGH/CRITICAL SSD-5 finding blocks the unit (default off)."""
+    return os.environ.get(GATE_ENV_VAR, "").strip().lower() == "on"
+
+
 def _init_interceptor(original, self, args, kwargs):
     original(self, *args, **kwargs)
     if kwargs.get("node") == ssd.ANALYZER_ID and enabled():
@@ -111,3 +123,4 @@ def apply() -> None:
     intercept_method(
         LLMAnalyzerBase, "__init__", _init_interceptor, expected_params=("base_prompt", "node")
     )
+    _score_patches.register_gate_rule(RULE_ID, gate_enabled)

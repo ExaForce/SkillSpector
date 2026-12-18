@@ -125,3 +125,45 @@ def test_ssd5_findings_pass_through_as_llm_findings(llm, monkeypatch):
     [finding] = ssd.node(STATE)["findings"]
     assert (finding.rule_id, finding.severity, finding.file) == ("SSD-5", "HIGH", "SKILL.md")
     assert is_llm_finding(finding)
+
+
+# --- SKILLSPECTOR_EXA_SSD5_GATE ---------------------------------------------------------------
+
+
+def _recommendation(findings, monkeypatch, gate):
+    from skillspector.models import Finding
+    from skillspector.nodes import report
+
+    monkeypatch.delenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", raising=False)
+    if gate is None:
+        monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(om.GATE_ENV_VAR, gate)
+    objs = [
+        Finding(rule_id=r, message="m", severity=s, confidence=c, file="SKILL.md")
+        for r, s, c in findings
+    ]
+    return report._compute_risk_score(objs, False, [{"path": "SKILL.md", "executable": False}])
+
+
+@pytest.mark.parametrize("gate", [None, "off", "bogus"])
+def test_ssd5_gate_off_by_default(monkeypatch, gate):
+    score, _band, rec = _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, gate)
+    assert rec != "DO_NOT_INSTALL" and score < 51
+
+
+@pytest.mark.parametrize("severity", ["HIGH", "CRITICAL"])
+def test_ssd5_gate_on_blocks_a_lone_high(monkeypatch, severity):
+    score, band, rec = _recommendation([("SSD-5", severity, 1.0)], monkeypatch, "on")
+    assert (score, band, rec) == (51, "HIGH", "DO_NOT_INSTALL")
+
+
+def test_ssd5_gate_ignores_medium_and_other_ssd_rules(monkeypatch):
+    for findings in ([("SSD-5", "MEDIUM", 1.0)], [("SSD-3", "HIGH", 1.0)]):
+        assert _recommendation(findings, monkeypatch, "on")[2] != "DO_NOT_INSTALL"
+
+
+def test_ssd5_gate_does_not_need_the_category_flag(monkeypatch):
+    # The gate acts on findings; the category flag only decides whether SSD-5 is asked for.
+    monkeypatch.delenv(om.ENV_VAR, raising=False)
+    assert _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, "on")[2] == "DO_NOT_INSTALL"
