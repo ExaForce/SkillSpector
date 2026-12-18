@@ -137,3 +137,24 @@ def test_units_without_external_labels_are_unchanged(tmp_path):
     assert unit.label_source == "name"
     assert unit.label == "PI_B13"
     assert unit.corpus == "malware"
+
+
+def test_unscored_units_are_skipped(tmp_path):
+    root = tmp_path / "Dataset"
+    _skill(root, "malware", "keep__msb-a")
+    _skill(root, "malware", "skip__msb-b")
+    _skill(root, "benign", "skip__clawhub-c")
+    (root / "Skills" / "_unscored_units.jsonl").write_text(
+        json.dumps(
+            {"unit": "malware/skip__msb-b", "verdict": "unverifiable", "reason": "runtime only"}
+        )
+        + "\n"
+        + json.dumps(
+            {"unit": "benign/skip__clawhub-c", "verdict": "contested", "reason": "judges split"}
+        )
+        + "\n"
+    )
+
+    names = set(_by_name(discover(root)))
+
+    assert names == {"keep__msb-a"}

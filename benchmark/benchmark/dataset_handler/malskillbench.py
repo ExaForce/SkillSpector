@@ -120,6 +120,9 @@ class LabelStore:
         self.code_behavior = _load_code_classified(anchor)  # (json_name, pyfile) -> Bxx
         self.prompt_behavior = _load_prompt_classified(anchor)  # (source, text) -> Bxx
         self.external = _load_external(anchor)  # "malware/<dir>" -> imported-unit label record
+        self.unscored = _load_unscored(
+            anchor
+        )  # "malware/<dir>" | "benign/<dir>" left out of every run
 
 
 # Provenance values (Skills/_external_labels.jsonl) that mean a sample was collected in the wild as-is.
@@ -142,6 +145,22 @@ def _load_external(anchor: pathlib.Path) -> dict[str, dict]:
             rec = json.loads(line)
             out[rec["unit"]] = rec
     return out
+
+
+def _load_unscored(anchor: pathlib.Path) -> frozenset[str]:
+    """Parse Skills/_unscored_units.jsonl -> {"malware/<dir>" | "benign/<dir>"}.
+
+    Units whose label the package cannot support (verdict ``unverifiable``, e.g. harm observed only at runtime) or
+    that blind judges split on (``contested``). They are skipped, so they count neither as caught nor as missed.
+    """
+    path = anchor / "Skills" / "_unscored_units.jsonl"
+    if not path.is_file():
+        return frozenset()
+    return frozenset(
+        json.loads(line)["unit"]
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    )
 
 
 def _apply_external(unit: Unit, rec: dict) -> None:
@@ -307,6 +326,8 @@ def collect_skills(root: pathlib.Path, anchor: pathlib.Path, labels: LabelStore)
         ]
     for d in sorted(candidates):
         cls = d.parent.name
+        if f"{cls}/{d.name}" in labels.unscored:
+            continue
         malicious = cls == "malware"
         unit = Unit(
             unit_path=rel_id(d, anchor),
