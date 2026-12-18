@@ -553,3 +553,91 @@ def test_replay_copies_verifier_columns():
     assert con.execute(
         "SELECT verifier_status, verifier_dropped FROM classifications WHERE run_id = ?", [new]
     ).fetchone() == ("ok", 3)
+
+
+# --- PR #22 review: the scanner-side SSD-5 gate and the Terra verifier ---------------------
+
+
+def _cls(con, run_id, unit):
+    return con.execute(
+        "SELECT classification, is_malicious, risk_score, verifier_status FROM classifications "
+        "WHERE run_id = ? AND unit_path = ?",
+        [run_id, unit],
+    ).fetchone()
+
+
+def test_replay_undoes_the_scanner_gate_clamp():
+    # The review's example: a lone SSD-5 HIGH (confidence 1.0) scores 25; the default gate stored 51.
+    con = _fresh_db()
+    _src_run(con)
+    _add_unit(con, "src", "gated", truth=False, score=51, findings=[_f("SSD-5", "HIGH")])
+    # a gated unit whose raw score was already above the cut keeps its stored score
+    two = [_f("SSD-5", "HIGH"), _f("SC1", "CRITICAL"), _f("SC2", "CRITICAL")]
+    _add_unit(con, "src", "high", truth=True, score=60, findings=two)
+    _set_config(con, "src", {"git_sha": "x", "env": {}, "scanner_gate_rules": ["SSD-5"]})
+
+    off = replay_run(con, "src", Policy(), "gate off")
+    assert _cls(con, off, "gated")[:3] == ("CAUTION", False, 25)
+    assert _cls(con, off, "high")[2] == 60
+    on = replay_run(con, "src", Policy(gate_rules=("SSD-5",)), "gate on")
+    assert _cls(con, on, "gated")[:3] == ("DO_NOT_INSTALL", True, 51)
+    assert _outcomes(con, on) != _outcomes(con, off)  # an on/off A/B now shows the gate
+
+
+def test_replay_of_a_run_without_scanner_gates_keeps_its_stored_51():
+    con = _fresh_db()
+    _src_run(con)
+    _add_unit(con, "src", "u", truth=False, score=51, findings=[_f("SSD-5", "HIGH")])
+    _set_config(con, "src", {"git_sha": "x", "env": {}, "scanner_gate_rules": []})
+    new = replay_run(con, "src", Policy(), "no gates")
+    assert _cls(con, new, "u")[2] == 51
+
+
+@pytest.mark.skipif(not _git_has("caa8f9e0"), reason="needs the fork's git history")
+def test_replay_refuses_a_gate_registry_run_that_does_not_record_its_gates():
+    con = _fresh_db()
+    _src_run(con)
+    _add_unit(con, "src", "u", truth=False, score=51, findings=[_f("SSD-5", "HIGH")])
+    _set_config(con, "src", {"git_sha": "caa8f9e0", "env": {}})
+    with pytest.raises(SystemExit, match="gate rules"):
+        replay_run(con, "src", Policy(), "x")
+
+
+def _cascade_src(con):
+    """A Terra-verified source: a benign unit at 49 the first pass did not block (never reviewed)."""
+    _src_run(con)
+    _add_unit(con, "src", "b49", truth=False, score=49, findings=[_f("SC1", "HIGH")])
+    _add_unit(con, "src", "m60", truth=True, score=60, findings=[_f("SC1", "CRITICAL")])
+    con.execute(
+        "UPDATE classifications SET verifier_status = 'not_blocked' WHERE unit_path = 'b49'"
+    )
+    con.execute("UPDATE classifications SET verifier_status = 'ok' WHERE unit_path = 'm60'")
+    _set_config(con, "src", {"git_sha": "x", "env": {}, "scanner_gate_rules": ["SSD-5"]})
+
+
+@pytest.mark.parametrize("policy", [Policy(threshold=49), Policy(), Policy(threshold=60)])
+def test_replay_refuses_to_change_a_verifier_aware_runs_first_pass(policy):
+    con = _fresh_db()
+    _cascade_src(con)
+    with pytest.raises(SystemExit, match="Terra"):
+        replay_run(con, "src", policy, "x")
+    assert con.execute("SELECT count(*) FROM runs").fetchone()[0] == 1  # nothing written
+
+
+def test_replay_of_a_verifier_aware_run_under_the_scanners_own_policy_is_allowed():
+    con = _fresh_db()
+    _cascade_src(con)
+    new = replay_run(con, "src", Policy(gate_rules=("SSD-5",)), "identity")
+    assert _outcomes(con, new) == _outcomes(con, "src")
+
+
+def test_replay_override_marks_units_blocked_without_terra_review():
+    con = _fresh_db()
+    _cascade_src(con)
+    new = replay_run(con, "src", Policy(threshold=49), "T49", allow_unverified=True)
+    assert _cls(con, new, "b49") == ("DO_NOT_INSTALL", True, 51, "unreviewed")
+    assert _cls(con, new, "m60")[3] == "ok"
+    cfg = json.loads(
+        con.execute("SELECT config_json FROM runs WHERE run_id = ?", [new]).fetchone()[0]
+    )
+    assert cfg["unverified_blocks"] is True

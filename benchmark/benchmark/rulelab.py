@@ -46,7 +46,7 @@ from skillspector.nodes.report import _SEVERITY_POINTS
 
 from .dataset_handler.malskillbench import MalSkillBenchHandler
 from .models import Unit
-from .replay import clamped_scores_reason
+from .replay import clamped_scores_reason, verifier_aware_reason
 from .report.query import one, rows
 
 # Whitespace runs over 16 chars collapse to one space, as in ``skillspector.exaforce._lure_rules``
@@ -359,6 +359,11 @@ def main(db_path, run, patterns_module, dataset, output, matched_out):
         if reason := clamped_scores_reason(con, run):
             # flips() reads risk_score as the raw score against upstream's cut
             raise click.ClickException(f"{reason}; rulelab needs raw scores (cut 51)")
+        if reason := verifier_aware_reason(con, run):
+            # a flip blocks a unit Terra never reviewed; use a run scanned with the verifier off
+            raise click.ClickException(
+                f"{reason}; rulelab needs a run scanned with SKILLSPECTOR_EXA_VERIFIER=off"
+            )
         meta = {
             r["unit_path"]: r
             for r in rows(

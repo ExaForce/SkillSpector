@@ -141,8 +141,15 @@ def test_run_config_json_records_units_file(tmp_path):
             "path": str(f.resolve()),
             "sha256": hashlib.sha256(b"a\nb\n").hexdigest(),
         },
+        "scanner_gate_rules": ["SSD-5"],  # the SSD-5 gate is on unless set to off
     }
     assert json.loads(bm.run_config_json(env, "abc", None))["units_file"] is None
+
+
+def test_run_config_json_records_the_scanner_gate_rules_of_its_env():
+    off = {"SKILLSPECTOR_EXA_SSD5_GATE": "off"}
+    assert json.loads(bm.run_config_json(off, "abc", None))["scanner_gate_rules"] == []
+    assert json.loads(bm.run_config_json({}, "abc", None))["scanner_gate_rules"] == ["SSD-5"]
 
 
 def _resume_db(tmp_path, config_json):

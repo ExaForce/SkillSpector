@@ -255,12 +255,29 @@ def units_file_record(path: str | os.PathLike | None) -> dict | None:
     return {"path": str(p), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
 
 
+def scanner_gate_rules(environ: Mapping[str, str]) -> list[str]:
+    """The rule ids the scanner's gate (``_score_patches.register_gate_rule``) blocks on under *environ*.
+
+    A gate hit's stored ``risk_score`` is clamped to at least 51, so replay needs to know which rules
+    were on (:func:`benchmark.replay.source_gate_rules`). Read from the scanner's own registry, its
+    predicates evaluated against *environ*. The SkillSpector import stays local, as in ``runner``.
+    """
+    from unittest import mock
+
+    import skillspector.exaforce  # noqa: F401  (applies the patches, which register the gates)
+    from skillspector.exaforce import _score_patches
+
+    with mock.patch.dict(os.environ, dict(environ), clear=True):
+        return sorted(rule for rule, enabled in _score_patches._GATE_RULES.items() if enabled())
+
+
 def run_config_json(
     environ: Mapping[str, str], git_sha: str, units_file: str | os.PathLike | None
 ) -> str:
-    """``runs.config_json``: :func:`config_snapshot` plus the ``units_file`` record."""
+    """``runs.config_json``: :func:`config_snapshot`, the ``units_file`` record and the scanner's gate rules."""
     cfg = json.loads(config_snapshot(environ, git_sha))
     cfg["units_file"] = units_file_record(units_file)
+    cfg["scanner_gate_rules"] = scanner_gate_rules(environ)
     return json.dumps(cfg)
 
 
