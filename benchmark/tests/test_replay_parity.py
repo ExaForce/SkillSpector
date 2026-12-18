@@ -154,7 +154,7 @@ def test_unset_flag_equals_upstream_policy(monkeypatch):
     )  # not vacuous: the lists separate the default from P6's opt-in 49
 
 
-# --- EXA-CH1 gate (skillspector.exaforce._credential_rules registers it with _score_patches) ---
+# --- EXA-CH1 is not a gate (demoted 2026-12-18): the lists carry it as an ordinary finding ---
 
 
 def _gate_lists(n: int = 200) -> list[list[dict]]:
@@ -183,12 +183,13 @@ _GATE_LISTS = _gate_lists()
 
 
 @pytest.mark.parametrize("threshold", _THRESHOLDS)
-def test_classifier_gate_equals_replay_gate_rules(monkeypatch, threshold):
-    """The classifier's EXA-CH1 gate is replay's ``gate_rules=("EXA-CH1",)`` in ``any`` mode."""
+def test_classifier_without_ssd5_gate_equals_replay_without_gates(monkeypatch, threshold):
+    """With the SSD-5 gate off, the classifier gates nothing: EXA-CH1 findings are scored, never gated."""
     from benchmark.replay import _gate_hit
 
-    policy = Policy(threshold=threshold, gate_rules=("EXA-CH1",))
+    policy = Policy(threshold=threshold, gate_rules=())
     monkeypatch.setenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", str(threshold))
+    monkeypatch.setenv("SKILLSPECTOR_EXA_SSD5_GATE", "off")
     mismatches = []
     for i, findings in enumerate(_GATE_LISTS):
         score = min(100, max(0, int(rescore(findings, _EXECUTABLE, policy, _NON_EXECUTABLE))))
@@ -246,7 +247,7 @@ def test_classifier_ssd5_gate_equals_replay_gemma_gate(monkeypatch, gate, thresh
     """``SKILLSPECTOR_EXA_SSD5_GATE=on`` is replay's gemma-gate policy (gate_rules SSD-5, any mode)."""
     from benchmark.replay import _gate_hit
 
-    rules = ("SSD-5", "EXA-CH1") if gate == "on" else ("EXA-CH1",)
+    rules = ("SSD-5",) if gate == "on" else ()
     policy = Policy(threshold=threshold, gate_rules=rules)
     monkeypatch.setenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", str(threshold))
     monkeypatch.setenv("SKILLSPECTOR_EXA_SSD5_GATE", gate)
@@ -274,4 +275,5 @@ def test_classifier_ssd5_gate_equals_replay_gemma_gate(monkeypatch, gate, thresh
         )[0]
         for f in _SSD5_LISTS
     )
-    assert flips > 0  # not vacuous
+    if gate == "on":
+        assert flips > 0  # not vacuous: the SSD-5 gate changes some verdicts

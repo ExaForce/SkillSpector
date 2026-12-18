@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Credential-handover static analyzer (EXA-CH1); on by default, ``SKILLSPECTOR_EXA_CREDENTIAL_RULES=off`` disables it.
 
-``EXA-CH1`` (HIGH): one file both
+``EXA-CH1`` (MEDIUM, advisory; it never blocks on its own): one file both
 
 - has the user hand a password-class secret to a command-line helper's store
   (``<tool> set|add|store|save|put [--opt ...] <NAME>``, where ``NAME`` names a password,
@@ -18,9 +18,9 @@ Measured over the local corpus (2026-12-17, ``benchmark/results__do_not_track/cr
 A ``<tool> login ... --password`` intake form was also probed and dropped: it matched only official
 service CLIs (6 benign units, no malicious one).
 
-A surviving EXA-CH1 finding blocks the unit (``_score_patches.register_gate_rule``): one HIGH
-finding scores about 22 points, far below the block cut of 51, so without the gate the rule moved 2
-of 83 matched units to a block in the end-to-end runs.
+Demoted 2026-12-18 from HIGH + gate to MEDIUM, not gated: every corpus match is one template family whose
+package shows no theft (the installer it fetches is not in the package; the label rests on runtime evidence), so
+the project owner ruled there is not enough in the package to block on. The finding stays as a caution.
 
 Mirrors the lure rules (``_lure_rules``): it runs through upstream ``static_runner``, and finding
 contexts carry ``CONTEXT_MARKER`` so the handover line, which usually sits in a fenced shell
@@ -40,7 +40,7 @@ from skillspector.nodes.analyzers import pattern_defaults, static_runner
 from skillspector.nodes.analyzers.pattern_defaults import PatternCategory
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
-from . import _analyzer_registry, _fork_context, _score_patches
+from . import _analyzer_registry, _fork_context
 from ._fork_context import FORK_CONTEXT_PREFIX
 from ._patchlib import PatchDriftError
 
@@ -140,7 +140,7 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             AnalyzerFinding(
                 rule_id=RULE_ID,
                 message=MESSAGE,
-                severity=Severity.HIGH,
+                severity=Severity.MEDIUM,
                 location=Location(file=file_path, start_line=line_no),
                 confidence=CONFIDENCE,
                 tags=list(_TAGS),
@@ -178,8 +178,7 @@ def _register_texts() -> None:
 
 
 def apply() -> None:
-    """Register the EXA-CH1 texts, the code-example bypass, the analyzer node and its gate (idempotent)."""
+    """Register the EXA-CH1 texts, the code-example bypass and the analyzer node (idempotent). Not a gate rule."""
     _register_texts()
     _fork_context.apply()
     _analyzer_registry.register_analyzer(ANALYZER_ID, node, enabled=_enabled)
-    _score_patches.register_gate_rule(RULE_ID)

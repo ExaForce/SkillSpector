@@ -19,7 +19,7 @@ from skillspector.suppression import Baseline, SuppressionRule
 graph_mod = importlib.import_module("skillspector.graph")
 report_mod = importlib.import_module("skillspector.nodes.report")
 
-# EXA-CH1 (HIGH, gate) on the handover line; EXA-LU1, SC2 and TM2 (HIGH) on the install line;
+# EXA-CH1 (MEDIUM) on the handover line; EXA-LU1, SC2 and TM2 (HIGH) on the install line;
 # SSRF2 (MEDIUM) on the localhost request line.
 BLOCKED_SKILL = "\n".join(
     [
@@ -150,12 +150,16 @@ def test_drop_unblocks_when_score_falls(no_llm_graph, terra, tmp_path):
     assert meta["dropped_files"] == []
 
 
-def test_kept_gate_finding_still_blocks(no_llm_graph, terra, tmp_path):
-    terra(keep={"EXA-CH1"})
+def test_kept_gate_finding_still_blocks(no_llm_graph, terra, tmp_path, monkeypatch):
+    # Gate mechanism, independent of which production rules gate: register EXA-LU1 for this test only.
+    from skillspector.exaforce import _score_patches
+
+    monkeypatch.setitem(_score_patches._GATE_RULES, "EXA-LU1", lambda: True)
+    terra(keep={"EXA-LU1"})
     body = _body(_run(no_llm_graph, tmp_path))
     assert body["risk_assessment"]["recommendation"] == "DO_NOT_INSTALL"
     assert body["risk_assessment"]["score"] >= 51
-    assert [i["id"] for i in body["issues"]] == ["EXA-CH1"]
+    assert [i["id"] for i in body["issues"]] == ["EXA-LU1"]
     assert body["metadata"]["exaforce_verifier"]["status"] == "ok"
 
 

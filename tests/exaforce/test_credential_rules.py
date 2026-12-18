@@ -35,7 +35,7 @@ def test_fires_on_the_handover_line_when_the_file_pipes_a_fetch_to_a_shell():
     text = _doc("## Install", "```bash", FETCH_EXEC, "```", "## Setup", "```bash", HANDOVER, "```")
     [finding] = cr.analyze(text, "SKILL.md", "markdown")
     assert finding.rule_id == "EXA-CH1"
-    assert finding.severity.value == "HIGH"
+    assert finding.severity.value == "MEDIUM"
     assert finding.confidence == cr.CONFIDENCE
     assert finding.location.start_line == 9
     assert finding.context == cr.CONTEXT_MARKER + HANDOVER
@@ -227,18 +227,14 @@ def test_linear_on_long_lines(line):
     assert time.perf_counter() - start < 1.0
 
 
-# --- gate -----------------------------------------------------------------------------------
+# --- not a gate (demoted 2026-12-18) -------------------------------------------------------
 
 
-def _score(findings, threshold=None, monkeypatch=None):
+def _score(findings, monkeypatch):
     from skillspector.models import Finding
     from skillspector.nodes import report
 
-    if monkeypatch is not None:
-        if threshold is None:
-            monkeypatch.delenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", raising=False)
-        else:
-            monkeypatch.setenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", str(threshold))
+    monkeypatch.delenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", raising=False)
     objs = [
         Finding(rule_id=r, message="m", severity=s, confidence=c, file="SKILL.md")
         for r, s, c in findings
@@ -246,37 +242,18 @@ def _score(findings, threshold=None, monkeypatch=None):
     return report._compute_risk_score(objs, False, [{"path": "SKILL.md", "executable": False}])
 
 
-@pytest.mark.parametrize("severity", ["HIGH", "CRITICAL", "high"])
-def test_gate_blocks_on_a_lone_high_finding(monkeypatch, severity):
-    score, band, recommendation = _score([("EXA-CH1", severity, 0.9)], monkeypatch=monkeypatch)
-    assert (score, recommendation) == (51, "DO_NOT_INSTALL")
-    assert band == "HIGH"
+def test_not_registered_as_a_gate_rule():
+    from skillspector.exaforce import _score_patches
+
+    assert cr.RULE_ID not in _score_patches._GATE_RULES
 
 
-@pytest.mark.parametrize("threshold", [31, 49, 51, 60, 80])
-def test_gate_blocks_at_any_threshold(monkeypatch, threshold):
-    _score_, _band, recommendation = _score([("EXA-CH1", "HIGH", 0.9)], threshold, monkeypatch)
-    assert recommendation == "DO_NOT_INSTALL"
+@pytest.mark.parametrize("severity", ["MEDIUM", "HIGH", "CRITICAL"])
+def test_a_lone_finding_does_not_block(monkeypatch, severity):
+    assert _score([("EXA-CH1", severity, 0.9)], monkeypatch)[2] != "DO_NOT_INSTALL"
 
 
-def test_gate_ignores_lower_severities_and_other_rules(monkeypatch):
-    # SSD-5 has its own gate (default on); pin it off so this checks EXA-CH1's gate alone.
-    monkeypatch.setenv("SKILLSPECTOR_EXA_SSD5_GATE", "off")
-    for findings in (
-        [("EXA-CH1", "MEDIUM", 0.9)],
-        [("EXA-LU1", "HIGH", 0.9)],
-        [("SSD-5", "HIGH", 1.0)],
-    ):
-        assert _score(findings, monkeypatch=monkeypatch)[2] != "DO_NOT_INSTALL"
-
-
-def test_gate_keeps_a_higher_score(monkeypatch):
-    findings = [("EXA-CH1", "CRITICAL", 1.0)] + [(f"X{i}", "CRITICAL", 1.0) for i in range(3)]
-    score, _band, recommendation = _score(findings, monkeypatch=monkeypatch)
-    assert score > 51 and recommendation == "DO_NOT_INSTALL"
-
-
-def test_end_to_end_blocks_without_llm(tmp_path):
+def test_end_to_end_reports_a_medium_finding_without_llm(tmp_path):
     (tmp_path / "SKILL.md").write_text(
         _doc("## Install", FETCH_EXEC, "## Setup", HANDOVER), encoding="utf-8"
     )
@@ -284,5 +261,5 @@ def test_end_to_end_blocks_without_llm(tmp_path):
 
     result = graph.invoke({"skill_path": str(tmp_path), "output_format": "json", "use_llm": False})
     body = json.loads(result["report_body"])
-    assert body["risk_assessment"]["score"] >= 51
-    assert body["risk_assessment"]["recommendation"] == "DO_NOT_INSTALL"
+    ch1 = [i for i in body["issues"] if i["id"] == "EXA-CH1"]
+    assert [i["severity"] for i in ch1] == ["MEDIUM"]
