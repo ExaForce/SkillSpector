@@ -190,3 +190,53 @@ def test_ssd5_gate_does_not_need_the_category_flag(monkeypatch):
     # The gate acts on findings; the category flag only decides whether SSD-5 is asked for.
     monkeypatch.delenv(om.ENV_VAR, raising=False)
     assert _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, "on")[2] == "DO_NOT_INSTALL"
+
+
+def _report(findings, monkeypatch):
+    """The real report node's (score, band, recommendation) and listed issue ids, gate at its default."""
+    import json
+
+    from skillspector.models import Finding
+    from skillspector.nodes import report
+
+    monkeypatch.delenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", raising=False)
+    monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    objs = [
+        Finding(rule_id=r, message="m", severity=s, confidence=c, file="SKILL.md")
+        for r, s, c in findings
+    ]
+    state = {
+        "findings": objs,
+        "effective_finding_ids": [f.finding_id for f in objs],
+        "component_metadata": [{"path": "SKILL.md", "type": "markdown", "executable": False}],
+        "has_executable_scripts": False,
+        "manifest": {"name": "gate-dedup"},
+        "skill_path": "gate-dedup",
+        "output_format": "json",
+        "use_llm": False,
+    }
+    body = json.loads(report.report(state)["report_body"])
+    ra = body["risk_assessment"]
+    return (ra["score"], ra["severity"], ra["recommendation"]), sorted(
+        (i["id"], i["severity"]) for i in body["issues"]
+    )
+
+
+@pytest.mark.parametrize(
+    "findings",
+    [
+        # a higher-confidence MEDIUM in the same file: upstream dedupe keeps only the MEDIUM for scoring
+        [("SSD-5", "HIGH", 0.7), ("SSD-5", "MEDIUM", 0.9)],
+        # equal confidence, MEDIUM first: dedupe keeps the first
+        [("SSD-5", "MEDIUM", 0.9), ("SSD-5", "HIGH", 0.9)],
+    ],
+)
+def test_ssd5_gate_sees_every_listed_finding_not_the_deduplicated_ones(monkeypatch, findings):
+    verdict, issues = _report(findings, monkeypatch)
+    assert ("SSD-5", "HIGH") in issues  # the report lists the HIGH finding ...
+    assert verdict == (51, "HIGH", "DO_NOT_INSTALL")  # ... so the gate blocks, as a lone HIGH does
+
+
+def test_ssd5_gate_report_level_lone_high_and_lone_medium(monkeypatch):
+    assert _report([("SSD-5", "HIGH", 0.7)], monkeypatch)[0] == (51, "HIGH", "DO_NOT_INSTALL")
+    assert _report([("SSD-5", "MEDIUM", 0.9)], monkeypatch)[0][2] != "DO_NOT_INSTALL"

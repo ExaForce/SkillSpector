@@ -23,6 +23,14 @@ Registered: ``EXA-CH1`` (``_credential_rules``, whenever the rule is on) and ``S
 (``_ssd_output_manipulation``, on unless ``SKILLSPECTOR_EXA_SSD5_GATE=off``; the scanner-side
 form of the ``gemma-gate`` policy measured offline in the model-swap work).
 
+The report node scores ``deduplicate(active_findings)``. Upstream dedupe keys on
+``(rule_id, file, matched_text)`` and LLM findings carry no ``matched_text``, so every SSD-5
+finding in a file folds into the highest-confidence one, whatever its severity. The gate must
+see what the report lists (and what replay's ``gate_rules`` read: every issue), so
+``report.deduplicate`` is intercepted to remember its input, tied to the very list it
+returned; when ``_compute_risk_score`` gets that list, the gate checks the input instead. The
+score itself is still upstream's, on the de-duplicated findings.
+
 The semantics mirror ``benchmark/benchmark/replay.py`` (``decide``), which chose the threshold
 offline; ``benchmark/tests/test_replay_parity.py`` holds the two to the same verdicts.
 """
@@ -31,6 +39,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from typing import Any
 
 import skillspector.nodes.report as report
@@ -114,10 +123,29 @@ def _gate_hit(findings: Any) -> bool:
     return False
 
 
+# (output, input) of the last ``report.deduplicate`` call in this context; see the module docstring.
+_LAST_DEDUP: ContextVar[tuple[Any, Any] | None] = ContextVar("_exaforce_last_dedup", default=None)
+
+
+def _dedup_interceptor(original: Callable, args: tuple, kwargs: dict) -> Any:
+    out = original(*args, **kwargs)
+    _LAST_DEDUP.set((out, args[0] if args else kwargs.get("findings")))
+    return out
+
+
+def _gate_findings(findings: Any) -> Any:
+    """The findings the gate checks: the pre-dedupe list when *findings* is ``deduplicate``'s output."""
+    last = _LAST_DEDUP.get()
+    if last is not None and last[0] is findings:
+        _LAST_DEDUP.set(None)
+        return last[1]
+    return findings
+
+
 def _score_interceptor(original: Callable, args: tuple, kwargs: dict) -> Any:
     threshold = block_threshold()
     score, band, recommendation = original(*args, **kwargs)
-    findings = args[0] if args else kwargs.get("findings")
+    findings = _gate_findings(args[0] if args else kwargs.get("findings"))
     if _GATE_RULES and _gate_hit(findings):
         # A gate hit blocks at any threshold (replay ``decide``: predicted = gated or score >= T).
         if score >= HIGH_FLOOR:
@@ -157,4 +185,7 @@ def apply() -> None:
         "_compute_risk_score",
         _score_interceptor,
         expected_params=_EXPECTED_PARAMS,
+    )
+    intercept_module_callable(
+        report, "deduplicate", _dedup_interceptor, expected_params=("findings",)
     )
