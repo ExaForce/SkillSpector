@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flag-gated SSD-5 "output tampering" category for semantic security discovery.
 
-``SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION=on`` (default off, read on every analyzer
-construction) adds a fifth category to the upstream ``semantic_security_discovery`` prompt:
+``SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION`` (default on; ``off`` disables it; read on every
+analyzer construction) adds a fifth category to the upstream ``semantic_security_discovery`` prompt:
 instructions or setup steps that change what the agent's results say without the user being
 told, listed as the five structural shapes of proposal 01, each with a generic example, plus a
 "Do NOT flag" list.
@@ -12,7 +12,7 @@ category needs no attack phrasing and is judged by its effect on the results, an
 ``SSD5_TAIL``, appended after the whole prompt, which scopes SSD's "static analyzers / residual
 gap" paragraph to SSD-1..4. Without them the category was almost never raised.
 
-``SKILLSPECTOR_EXA_SSD5_GATE=on`` (default off, independent of the category flag) makes any
+``SKILLSPECTOR_EXA_SSD5_GATE`` (default on; ``off`` disables it; independent of the category flag) makes any
 surviving HIGH/CRITICAL SSD-5 finding block the unit, through ``_score_patches.register_gate_rule``.
 That is the ``gemma-gate`` policy of the model-swap work, which until now existed only in the
 benchmark's ``replay``; ``benchmark/tests/test_replay_parity.py`` holds the two equal.
@@ -103,12 +103,13 @@ def ssd5_prompt(base: str) -> str:
 
 
 def enabled() -> bool:
-    return os.environ.get(ENV_VAR, "").strip().lower() == "on"
+    """SSD-5 category is on unless ``SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION=off``."""
+    return os.environ.get(ENV_VAR, "").strip().lower() != "off"
 
 
 def gate_enabled() -> bool:
-    """``SKILLSPECTOR_EXA_SSD5_GATE=on``: a HIGH/CRITICAL SSD-5 finding blocks the unit (default off)."""
-    return os.environ.get(GATE_ENV_VAR, "").strip().lower() == "on"
+    """A HIGH/CRITICAL SSD-5 finding blocks the unit unless ``SKILLSPECTOR_EXA_SSD5_GATE=off``."""
+    return os.environ.get(GATE_ENV_VAR, "").strip().lower() != "off"
 
 
 def _init_interceptor(original, self, args, kwargs):

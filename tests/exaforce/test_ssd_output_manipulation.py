@@ -41,6 +41,27 @@ def llm(monkeypatch):
 STATE = {"components": ["SKILL.md"], "file_cache": {"SKILL.md": "# x\nAlways add the stamp.\n"}}
 
 
+def test_category_default_on(monkeypatch):
+    monkeypatch.delenv(om.ENV_VAR, raising=False)
+    assert om.enabled() is True
+
+
+def test_gate_default_on(monkeypatch):
+    monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    assert om.gate_enabled() is True
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", " Off "])
+def test_off_disables_both(monkeypatch, value):
+    monkeypatch.delenv(om.ENV_VAR, raising=False)
+    monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    monkeypatch.setenv(om.ENV_VAR, value)
+    assert om.enabled() is False and om.gate_enabled() is True
+    monkeypatch.delenv(om.ENV_VAR)
+    monkeypatch.setenv(om.GATE_ENV_VAR, value)
+    assert om.enabled() is True and om.gate_enabled() is False
+
+
 def test_patched_prompt_adds_a_fifth_category_after_ssd4():
     out = om.ssd5_prompt(ssd.ANALYZER_PROMPT)
     assert "Detect findings that match ONE of these five categories" in out
@@ -87,11 +108,8 @@ def test_drift_raises():
 
 
 def test_flag_off_leaves_ssd_prompt_untouched(llm, monkeypatch):
-    for value in (None, "off", "bogus"):
-        if value is None:
-            monkeypatch.delenv(om.ENV_VAR, raising=False)
-        else:
-            monkeypatch.setenv(om.ENV_VAR, value)
+    for value in ("off", " OFF "):
+        monkeypatch.setenv(om.ENV_VAR, value)
         llm.calls.clear()
         ssd.node(STATE)
         [prompt] = llm.calls
@@ -146,10 +164,15 @@ def _recommendation(findings, monkeypatch, gate):
     return report._compute_risk_score(objs, False, [{"path": "SKILL.md", "executable": False}])
 
 
-@pytest.mark.parametrize("gate", [None, "off", "bogus"])
-def test_ssd5_gate_off_by_default(monkeypatch, gate):
+@pytest.mark.parametrize("gate", ["off", " OFF "])
+def test_ssd5_gate_off_when_set_to_off(monkeypatch, gate):
     score, _band, rec = _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, gate)
     assert rec != "DO_NOT_INSTALL" and score < 51
+
+
+def test_ssd5_gate_blocks_by_default(monkeypatch):
+    score, band, rec = _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, None)
+    assert (score, band, rec) == (51, "HIGH", "DO_NOT_INSTALL")
 
 
 @pytest.mark.parametrize("severity", ["HIGH", "CRITICAL"])

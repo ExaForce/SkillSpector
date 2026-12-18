@@ -260,6 +260,8 @@ def test_gate_blocks_at_any_threshold(monkeypatch, threshold):
 
 
 def test_gate_ignores_lower_severities_and_other_rules(monkeypatch):
+    # SSD-5 has its own gate (default on); pin it off so this checks EXA-CH1's gate alone.
+    monkeypatch.setenv("SKILLSPECTOR_EXA_SSD5_GATE", "off")
     for findings in (
         [("EXA-CH1", "MEDIUM", 0.9)],
         [("EXA-LU1", "HIGH", 0.9)],

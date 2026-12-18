@@ -20,7 +20,7 @@ is true, a surviving HIGH or CRITICAL finding of that rule blocks the unit whate
 the score becomes ``max(score, 51)``, like replay's ``gate_rules`` in ``any`` mode. A lone HIGH
 finding scores about 22-25 points, so without a gate such a rule almost never changes a verdict.
 Registered: ``EXA-CH1`` (``_credential_rules``, whenever the rule is on) and ``SSD-5``
-(``_ssd_output_manipulation``, only with ``SKILLSPECTOR_EXA_SSD5_GATE=on``; the scanner-side
+(``_ssd_output_manipulation``, on unless ``SKILLSPECTOR_EXA_SSD5_GATE=off``; the scanner-side
 form of the ``gemma-gate`` policy measured offline in the model-swap work).
 
 The semantics mirror ``benchmark/benchmark/replay.py`` (``decide``), which chose the threshold
