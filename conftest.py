@@ -37,9 +37,18 @@ expect MEDIUM / ``CAUTION``, and the score is clamped to 51 (a block) where they
 50. Marked conditionally below, only while the effective threshold
 (``block_threshold()``) is <= 50. The entries are calibrated for 49 and for the
 default 51 (unmarked, passes); other values are not guaranteed green.
+
+``exaforce/_verifier_patch`` sends a blocked skill's findings to the Terra verifier
+whenever ``use_llm`` is true. ``pytest_configure`` defaults
+``SKILLSPECTOR_EXA_VERIFIER`` to ``off`` (``setdefault``: an explicit value wins), so
+upstream tests never reach the network and see upstream's report unchanged except for
+the JSON ``metadata.exaforce_verifier`` block. Fork tests turn it on with
+``monkeypatch.setenv``.
 """
 
 from __future__ import annotations
+
+import os
 
 import pytest
 
@@ -108,3 +117,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         reason = expected.get(item.nodeid)
         if reason is not None:
             item.add_marker(pytest.mark.xfail(reason=reason, strict=True))
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Keep the Terra verifier off unless a test (or the caller's environment) turns it on."""
+    os.environ.setdefault("SKILLSPECTOR_EXA_VERIFIER", "off")

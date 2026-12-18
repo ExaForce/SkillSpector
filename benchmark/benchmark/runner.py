@@ -65,6 +65,8 @@ def _report_to_result(unit: Unit, report: dict, elapsed: float) -> ScanResult:
     risk = report.get("risk_assessment", {})
     meta = report.get("metadata", {})
     issues = report.get("issues", []) or []
+    verifier = meta.get("exaforce_verifier")
+    verifier = verifier if isinstance(verifier, dict) else None
     return ScanResult(
         unit=unit,
         scan_status="ok",
@@ -77,6 +79,8 @@ def _report_to_result(unit: Unit, report: dict, elapsed: float) -> ScanResult:
         llm_available=bool(meta.get("llm_available")),
         llm_calls_attempted=meta.get("llm_calls_attempted"),
         llm_calls_succeeded=meta.get("llm_calls_succeeded"),
+        verifier_status=verifier.get("status") if verifier else None,
+        verifier_dropped=len(verifier.get("dropped") or []) if verifier else None,
         issues=issues,
         components=report.get("components", []) or [],
     )

@@ -56,6 +56,7 @@ _EXTRAS_DIMS: dict[str, Sequence[str] | None] = {
     "validity_tiers": TIER_KEYS,
     "fp_by_size": SIZE_KEYS,
     "splits": None,
+    "family_recall": None,
 }
 
 

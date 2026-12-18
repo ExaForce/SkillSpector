@@ -19,3 +19,13 @@ def run_in_subprocess():
         return result.stdout
 
     return _run
+
+
+@pytest.fixture(autouse=True)
+def _rearm_verifier_breaker():
+    """The verifier's per-process circuit breaker must not leak between tests."""
+    from skillspector.exaforce import _verifier
+
+    _verifier.reset_unavailable()
+    yield
+    _verifier.reset_unavailable()

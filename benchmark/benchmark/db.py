@@ -58,7 +58,9 @@ CREATE TABLE classifications (
     error TEXT,
     num_issues INTEGER,
     llm_calls_attempted INTEGER,
-    llm_calls_succeeded INTEGER  -- < attempted: some LLM batches were dropped (e.g. 429s)
+    llm_calls_succeeded INTEGER,  -- < attempted: some LLM batches were dropped (e.g. 429s)
+    verifier_status VARCHAR,  -- Terra verifier outcome (ok/refused/error/not_blocked/...)
+    verifier_dropped INTEGER  -- findings the verifier dropped
 );
 CREATE TABLE issues (
     run_id TEXT,
@@ -120,6 +122,8 @@ JOIN classifications c USING (run_id, unit_path);
 _MIGRATIONS = (
     "ALTER TABLE classifications ADD COLUMN IF NOT EXISTS llm_calls_attempted INTEGER",
     "ALTER TABLE classifications ADD COLUMN IF NOT EXISTS llm_calls_succeeded INTEGER",
+    "ALTER TABLE classifications ADD COLUMN IF NOT EXISTS verifier_status VARCHAR",
+    "ALTER TABLE classifications ADD COLUMN IF NOT EXISTS verifier_dropped INTEGER",
     "ALTER TABLE issues ADD COLUMN IF NOT EXISTS tags VARCHAR[]",
     "ALTER TABLE runs ADD COLUMN IF NOT EXISTS config_json TEXT",
 )
@@ -411,7 +415,8 @@ def _record_result_rows(con, run_id: str, res: ScanResult, no_llm: bool) -> None
     con.execute(
         "INSERT INTO classifications (run_id, unit_path, classification, is_malicious, "
         "risk_score, risk_severity, run_time, status, error, num_issues, "
-        "llm_calls_attempted, llm_calls_succeeded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "llm_calls_attempted, llm_calls_succeeded, verifier_status, verifier_dropped) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
             run_id,
             u.unit_path,
@@ -425,6 +430,8 @@ def _record_result_rows(con, run_id: str, res: ScanResult, no_llm: bool) -> None
             res.num_issues,
             res.llm_calls_attempted,
             res.llm_calls_succeeded,
+            res.verifier_status,
+            res.verifier_dropped,
         ],
     )
     for idx, issue in enumerate(res.issues):

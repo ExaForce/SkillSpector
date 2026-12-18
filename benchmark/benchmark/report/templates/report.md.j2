@@ -154,6 +154,14 @@ A caught SkillHarm unit is **attributed** when at least one MEDIUM+ issue points
 | attributed recall | {{ (bsh.attributed_recall if bsh else none) | metric }} | {{ (hsh.attributed_recall if hsh else none) | metric }} | {{ ((hsh.attributed_recall if hsh else none) | sub(bsh.attributed_recall if bsh else none)) | delta }} |
 {% endif %}
 
+{% if merged_extras.family_recall is not none %}
+## Family-weighted recall
+
+Recall per behavior with each template family (`_template_families.jsonl`: units stamped from one generator) counted once, so one campaign of many near-identical units cannot dominate a behavior. `n` = malicious units with a verdict.
+{{ rate_table(merged_extras.family_recall, 'behavior', 'recall', 'unit recall') }}
+{{ rate_table(merged_extras.family_recall, 'behavior', 'family_recall', 'family-weighted recall') }}
+
+{% endif %}
 ## Benign FP rate by package size
 
 Benign units bucketed by component count; FP rate = FP ÷ (FP + TN), errors excluded. `(none)` = no components recorded (usually a scan that errored).

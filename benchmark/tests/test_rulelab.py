@@ -416,3 +416,17 @@ def test_cli_refuses_a_run_with_clamped_scores(tmp_path, dataset, monkeypatch):
     monkeypatch.syspath_prepend(str(mod.parent))
     res = CliRunner().invoke(main, [str(db), "r1", "--patterns-module", "rl_fake_patterns"])
     assert res.exit_code != 0 and "THRESHOLD=49" in res.output, res.output
+
+
+def test_cli_refuses_a_terra_verified_run(tmp_path, dataset, monkeypatch):
+    # PR #22 review: a candidate's extra points block units Terra never reviewed (post-Terra scores).
+    db = _disk_db(tmp_path, dataset)
+    con = duckdb.connect(str(db))
+    con.execute("ALTER TABLE classifications ADD COLUMN IF NOT EXISTS verifier_status VARCHAR")
+    con.execute("UPDATE classifications SET verifier_status = 'not_blocked' WHERE run_id = 'r1'")
+    con.close()
+    mod = tmp_path / "mods" / "rl_fake_patterns.py"
+    _w(mod, FAKE_MODULE)
+    monkeypatch.syspath_prepend(str(mod.parent))
+    res = CliRunner().invoke(main, [str(db), "r1", "--patterns-module", "rl_fake_patterns"])
+    assert res.exit_code != 0 and "Terra" in res.output, res.output
