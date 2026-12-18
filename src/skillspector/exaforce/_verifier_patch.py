@@ -10,9 +10,10 @@ positives, the report node runs again with those findings removed from ``effecti
 upstream's ``_compute_risk_score`` — with the fork's gate interceptor from ``_score_patches`` —
 re-decides: a gate-rule finding Terra keeps still blocks.
 
-Fail closed: an error, a refusal or any exception on the verification path returns the first pass
-unchanged. A JSON report carries the outcome in ``metadata["exaforce_verifier"]``; other formats
-carry no verifier metadata.
+Fail closed: an error, a refusal, an endpoint that does not serve the verifier (status ``unavailable``,
+see the circuit breaker in ``_verifier``) or any exception on the verification path returns the first
+pass unchanged. A JSON report carries the outcome in ``metadata["exaforce_verifier"]``, including
+``dropped_files`` (package files Terra did not see); other formats carry no verifier metadata.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ def _metadata(first: dict[str, Any], status: str, result: Any = None, dropped=()
         "prompt_tokens": getattr(result, "prompt_tokens", 0),
         "completion_tokens": getattr(result, "completion_tokens", 0),
         "seconds": getattr(result, "seconds", 0.0),
+        "dropped_files": list(getattr(result, "dropped_files", ())),
     }
 
 

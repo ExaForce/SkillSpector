@@ -147,6 +147,7 @@ def test_drop_unblocks_when_score_falls(no_llm_graph, terra, tmp_path):
     assert meta["error"] is None
     assert (meta["prompt_tokens"], meta["completion_tokens"]) == (100, 20)
     assert isinstance(meta["seconds"], float)
+    assert meta["dropped_files"] == []
 
 
 def test_kept_gate_finding_still_blocks(no_llm_graph, terra, tmp_path):
@@ -278,3 +279,57 @@ def test_apply_idempotent_and_drift(monkeypatch):
     monkeypatch.setattr(graph_mod, "report", lambda state: {})
     with pytest.raises(PatchDriftError):
         vp.apply()
+
+
+def test_dropped_files_reach_metadata(no_llm_graph, terra, tmp_path):
+    terra(keep={"EXA-CH1", "EXA-LU1", "SC2", "TM2", "SSRF2"})
+    (tmp_path / "blob.bin").write_bytes(b"\0\1\2")
+    (tmp_path / "node_modules" / "dep").mkdir(parents=True)
+    (tmp_path / "node_modules" / "dep" / "README.md").write_text("dependency docs\n")
+    body = _body(_run(no_llm_graph, tmp_path))
+    assert body["metadata"]["exaforce_verifier"]["dropped_files"] == ["blob.bin"]
+
+
+def test_unavailable_endpoint_keeps_first_pass_and_stops_calling(no_llm_graph, terra, tmp_path):
+    import httpx
+    import openai
+
+    req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    fake = terra(
+        exc=openai.NotFoundError("not found", response=httpx.Response(404, request=req), body=None)
+    )
+    body = _body(_run(no_llm_graph, tmp_path))
+    assert body["risk_assessment"]["recommendation"] == "DO_NOT_INSTALL"
+    assert len(body["issues"]) == 5
+    meta = body["metadata"]["exaforce_verifier"]
+    assert (meta["status"], meta["dropped"]) == ("unavailable", [])
+
+    body = _body(_run(no_llm_graph, tmp_path))
+    assert len(fake.calls) == 1  # the breaker held: no second request
+    assert body["metadata"]["exaforce_verifier"]["status"] == "unavailable"
+    assert len(body["issues"]) == 5
+
+
+def test_production_graph_report_node_is_the_wrapper(run_in_subprocess):
+    """The compiled graph the CLI, MCP server and benchmark invoke runs the verifier.
+
+    A fresh interpreter, so no other test's graph rebuild can mask a missing recompile in
+    ``apply()``: both ``skillspector.graph``'s module-level ``graph`` and the package re-export
+    must carry the wrapper as their ``report`` node.
+    """
+    out = run_in_subprocess(
+        f"""
+        import sys
+        import skillspector
+        from skillspector import exaforce
+
+        exaforce.apply_patches()
+        module_graph = sys.modules["skillspector.graph"].graph
+        package_graph = sys.modules["skillspector"].graph
+        for compiled in (module_graph, package_graph):
+            func = compiled.nodes["report"].bound.func
+            print(bool(getattr(func, {vp.MARK!r}, False)))
+        print(package_graph is module_graph)
+        """
+    )
+    assert out.split() == ["True", "True", "True"]

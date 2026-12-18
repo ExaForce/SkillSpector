@@ -157,3 +157,173 @@ def test_prompt_is_v3_verbatim():
         hashlib.sha256(_verifier.PROMPT.encode()).hexdigest()
         == hashlib.sha256(OFFLINE_PROMPT.read_bytes()).hexdigest()
     )
+
+
+def test_package_text_skips_scanner_skip_dirs_not_hidden_dirs(tmp_path):
+    (tmp_path / "SKILL.md").write_text("skill\n")
+    for rel in ("node_modules/x/README.md", ".git/config", ".venv/lib/a.py", ".gemini/agent.md"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("text\n")
+    text, dropped = _verifier.package_text(tmp_path)
+    assert 'path=".gemini/agent.md"' in text
+    for rel in ("node_modules/x/README.md", ".git/config", ".venv/lib/a.py"):
+        assert rel not in text
+    assert dropped == []
+
+
+def test_skip_dirs_are_upstreams():
+    from skillspector.nodes import build_context
+
+    assert _verifier._SKIP_DIRS is build_context._SKIP_DIRS
+    assert {".git", "node_modules"} <= _verifier._SKIP_DIRS
+
+
+def test_is_text_reads_only_the_first_8k(tmp_path, monkeypatch):
+    f = tmp_path / "big.txt"
+    f.write_bytes(b"a" * 8192 + b"\0" + b"b" * 100)
+    assert _verifier.is_text(f) is True
+
+    def no_full_read(self):
+        raise AssertionError("whole-file read")
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", no_full_read)
+    assert _verifier.is_text(f) is True
+    (tmp_path / "bin").write_bytes(b"ab\0cd")
+    assert _verifier.is_text(tmp_path / "bin") is False
+
+
+def _mixed_package(tmp_path):
+    (tmp_path / "SKILL.md").write_text("skill\n")
+    (tmp_path / "aaa.md").write_text("doc\n")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "x.py").write_text("print(1)\n")
+    (tmp_path / "z.py").write_text("z\n")
+    return tmp_path
+
+
+def test_priority_does_not_change_a_package_that_fits(tmp_path):
+    root = _mixed_package(tmp_path)
+    plain = _verifier.package_text(root)
+    assert _verifier.package_text(root, {"scripts/x.py", "z.py"}) == plain
+    text = plain[0]
+    assert (
+        text.index('path="SKILL.md"')
+        < text.index('path="aaa.md"')
+        < text.index('path="scripts/x.py"')
+        < text.index('path="z.py"')
+    )
+
+
+def test_priority_keeps_cited_file_when_over_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(_verifier, "CHAR_CAP", 250)
+    root = _mixed_package(tmp_path)
+    (root / "aaa.md").write_text("a" * 150)
+    text, dropped = _verifier.package_text(root)
+    assert dropped == ["scripts/x.py"]  # the offline order lets the big doc starve the code
+
+    text, dropped = _verifier.package_text(root, {"scripts/x.py"})
+    assert dropped == ["aaa.md"]
+    assert text.index('path="SKILL.md"') < text.index('path="scripts/x.py"')
+    assert text.index('path="scripts/x.py"') < text.index('path="z.py"')
+
+
+def test_verify_reports_dropped_files_and_passes_finding_files(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(_verifier, "CHAR_CAP", 250)
+    root = _mixed_package(tmp_path)
+    (root / "aaa.md").write_text("a" * 150)
+    (root / "bin.dat").write_bytes(b"\0")
+    f = Finding(rule_id="EXA-CH1", message="m", file="scripts/x.py", start_line=1)
+    cl = FakeClient(json.dumps({"false_positives": []}))
+    with caplog.at_level("INFO", logger=_verifier.__name__):
+        res = _verifier.verify([f], root, client=cl)
+    assert res.status == "ok"
+    assert res.dropped_files == ("aaa.md", "bin.dat")
+    assert '<file path="scripts/x.py">' in cl.calls[0]["messages"][1]["content"]
+    lines = [r.getMessage() for r in caplog.records if "not sent to the verifier" in r.getMessage()]
+    assert lines == ["verifier: 2 package file(s) not sent to the verifier: aaa.md, bin.dat"]
+    assert "a" * 150 not in lines[0]
+
+
+def test_timeout_env(monkeypatch):
+    for raw, want in (("30", 30.0), ("0", 120.0), ("-5", 120.0), ("abc", 120.0)):
+        monkeypatch.setenv(_verifier.TIMEOUT_ENV_VAR, raw)
+        assert _verifier.timeout() == want
+    monkeypatch.delenv(_verifier.TIMEOUT_ENV_VAR)
+    assert _verifier.timeout() == 120.0
+
+
+def _api_error(cls, status, message):
+    import httpx
+
+    req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    return cls(message, response=httpx.Response(status, request=req), body=None)
+
+
+def test_not_found_trips_breaker(tmp_path, caplog):
+    import openai
+
+    cl = FakeClient(exc=_api_error(openai.NotFoundError, 404, "Error code: 404 - not found"))
+    with caplog.at_level("WARNING", logger=_verifier.__name__):
+        res = _verifier.verify(_findings(), _skill(tmp_path), client=cl)
+    assert res.status == "unavailable"
+    assert res.false_positives == {}
+    assert len(cl.calls) == 1
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "openai.gpt-5.6-terra" in warnings[0].getMessage()
+
+    caplog.clear()
+    other = FakeClient(json.dumps({"false_positives": [{"id": 1, "reason": "x"}]}))
+    with caplog.at_level("WARNING", logger=_verifier.__name__):
+        res = _verifier.verify(_findings(), _skill(tmp_path), client=other)
+    assert res.status == "unavailable"
+    assert res.false_positives == {}
+    assert other.calls == []
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+    _verifier.reset_unavailable()
+    assert _verifier.verify(_findings(), _skill(tmp_path), client=other).status == "ok"
+
+
+def test_bad_request_naming_route_trips_breaker(tmp_path):
+    import openai
+
+    msg = "Error code: 400 - The model 'x' isn't supported on this route"
+    cl = FakeClient(exc=_api_error(openai.BadRequestError, 400, msg))
+    assert _verifier.verify(_findings(), _skill(tmp_path), client=cl).status == "unavailable"
+    nxt = FakeClient(json.dumps({"false_positives": []}))
+    assert _verifier.verify(_findings(), _skill(tmp_path), client=nxt).status == "unavailable"
+    assert nxt.calls == []
+
+
+@pytest.mark.parametrize(
+    "make_exc",
+    [
+        lambda openai, httpx: openai.APITimeoutError(
+            request=httpx.Request("POST", "https://example.invalid")
+        ),
+        lambda openai, httpx: _api_error(
+            openai.BadRequestError,
+            400,
+            "Error code: 400 - context_length_exceeded for model openai.gpt-5.6-terra",
+        ),
+        lambda openai, httpx: _api_error(openai.InternalServerError, 500, "upstream failure"),
+        lambda openai, httpx: _api_error(openai.RateLimitError, 429, "slow down"),
+    ],
+    ids=["timeout", "context_length", "5xx", "rate_limit"],
+)
+def test_other_errors_do_not_trip_breaker(tmp_path, make_exc):
+    import httpx
+    import openai
+
+    cl = FakeClient(exc=make_exc(openai, httpx))
+    assert _verifier.verify(_findings(), _skill(tmp_path), client=cl).status == "error"
+    nxt = FakeClient(json.dumps({"false_positives": []}))
+    assert _verifier.verify(_findings(), _skill(tmp_path), client=nxt).status == "ok"
+    assert len(nxt.calls) == 1
+
+
+def test_breaker_check_survives_missing_openai(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "openai", None)  # import openai -> ImportError
+    assert _verifier._is_unavailable_error(RuntimeError("model_not_found"), "m") is False
