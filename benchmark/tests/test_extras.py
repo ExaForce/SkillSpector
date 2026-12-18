@@ -358,3 +358,68 @@ def test_extras_attributed_recall_counts_units_with_no_injected_file(tmp_path):
     a = load_extras(con, "r1", None).skillharm_attributed
     assert (a.units, a.verdict_tp, a.attributed_tp) == (4, 3, 1)
     assert a.recall == 0.75 and a.attributed_recall == 0.25
+
+
+def _families_db(tmp_path):
+    """Four credential-theft units: three of one template (one caught), one on its own (caught)."""
+    con = _db(tmp_path)
+    con.execute("DELETE FROM classifications WHERE run_id = 'r1'")
+    con.execute("DELETE FROM units WHERE run_id = 'r1'")
+    con.execute("DELETE FROM components WHERE run_id = 'r1'")
+    _add_run_rows = [
+        ("Skills/malware/t1", True, True, "Credential Theft"),
+        ("Skills/malware/t2", True, False, "Credential Theft"),
+        ("Skills/malware/t3", True, False, "Credential Theft"),
+        ("Skills/malware/solo", True, True, "Credential Theft"),
+        ("Skills/malware/x", True, None, "Credential Theft"),  # errored: excluded
+        ("Skills/malware/nob", True, False, None),
+        ("Skills/benign/b", False, False, None),
+    ]
+    for unit_path, truth, pred, behavior in _add_run_rows:
+        con.execute(
+            "INSERT INTO units (run_id, unit_path, category, is_malicious, behavior)"
+            " VALUES ('r1', ?, 'Skills', ?, ?)",
+            [unit_path, truth, behavior],
+        )
+        con.execute(
+            "INSERT INTO classifications (run_id, unit_path, is_malicious, status, run_time)"
+            " VALUES ('r1', ?, ?, ?, 1.0)",
+            [unit_path, pred, "Error" if pred is None else "Done"],
+        )
+    _write_jsonl(
+        tmp_path / "Dataset" / "Skills" / "_template_families.jsonl",
+        [{"unit_path": f"Skills/malware/t{i}", "family": "T1"} for i in (1, 2, 3)]
+        + [{"unit_path": "Skills/malware/solo", "family": "T2"}],
+    )
+    return con
+
+
+def test_extras_family_recall(tmp_path):
+    rows = _by_key(load_extras(_families_db(tmp_path), "r1", None).family_recall)
+    ct = rows["Credential Theft"]
+    assert (ct.n, ct.families, ct.tp) == (4, 2, 2)
+    assert ct.recall == pytest.approx(0.5)
+    assert ct.family_recall == pytest.approx((1 / 3 + 1) / 2)
+    nob = rows["(no behavior)"]  # a unit absent from the families file is its own family
+    assert (nob.n, nob.families, nob.tp) == (1, 1, 0)
+
+
+def test_extras_family_recall_absent_without_file(tmp_path):
+    ex = load_extras(_db(tmp_path), "r1", None)
+    assert ex.family_recall is None
+    assert ex.labels_found is True  # the families file is optional
+    assert "## Family-weighted recall" not in build_report(_db(tmp_path), "r1")
+
+
+def test_report_renders_family_recall(tmp_path):
+    con = _families_db(tmp_path)
+    md = build_report(con, "r1")
+    assert "## Family-weighted recall" in md
+    row = next(
+        line
+        for line in md.splitlines()
+        if line.startswith("| Credential Theft ") and "0.667" in line
+    )
+    assert "| 4 |" in row
+    _add_run(con, "r2", tmp_path / "Dataset", [])
+    assert "## Family-weighted recall" in build_report(con, "r1", base="r2")

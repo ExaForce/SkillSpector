@@ -119,6 +119,46 @@ class LabelStore:
         self.inventory = _load_inventory(anchor)  # skill_dir_name -> taxonomy dict
         self.code_behavior = _load_code_classified(anchor)  # (json_name, pyfile) -> Bxx
         self.prompt_behavior = _load_prompt_classified(anchor)  # (source, text) -> Bxx
+        self.external = _load_external(anchor)  # "malware/<dir>" -> imported-unit label record
+
+
+# Provenance values (Skills/_external_labels.jsonl) that mean a sample was collected in the wild as-is.
+# Wild-*derived* variants (e.g. SkillTrustBench ``wild_diffused``) were rewritten, so they count as GENERATED.
+_WILD_PROVENANCE = frozenset({"wild"})
+_TEST_PROVENANCE = frozenset({"test_fixture"})
+
+
+def _load_external(anchor: pathlib.Path) -> dict[str, dict]:
+    """Parse Skills/_external_labels.jsonl -> {"malware/<dir>" | "benign/<dir>": record}.
+
+    One record per unit imported from another benchmark (see the import tools' PROVENANCE.md).
+    """
+    path = anchor / "Skills" / "_external_labels.jsonl"
+    if not path.is_file():
+        return {}
+    out: dict[str, dict] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            out[rec["unit"]] = rec
+    return out
+
+
+def _apply_external(unit: Unit, rec: dict) -> None:
+    """Label an imported unit from its external record; the directory stays authoritative for the verdict."""
+    provenance = rec.get("provenance") or ""
+    unit.corpus = rec.get("source_dataset") or unit.corpus
+    unit.label_source = "external"
+    if provenance in _WILD_PROVENANCE:
+        unit.sample_type = "WILD"
+    elif provenance in _TEST_PROVENANCE:
+        unit.sample_type = "TEST"
+    else:
+        unit.sample_type = "GENERATED"
+    if unit.is_malicious:
+        unit.attack_vector = rec.get("attack_vector")
+        unit.behavior = _behavior_name(rec.get("behavior"))
+        unit.label = canonical_label(rec.get("attack_vector"), rec.get("behavior"))
 
 
 def _load_inventory(anchor: pathlib.Path) -> dict[str, dict]:
@@ -276,7 +316,10 @@ def collect_skills(root: pathlib.Path, anchor: pathlib.Path, labels: LabelStore)
             is_malicious=malicious,
             corpus=cls,
         )
-        if malicious:
+        ext = labels.external.get(f"{cls}/{d.name}")
+        if ext is not None and bool(ext.get("is_malicious")) == malicious:
+            _apply_external(unit, ext)
+        elif malicious:
             _label_malware_skill(unit, d.name, labels)
         else:
             unit.label_source = "dir"  # benign status resolved from the directory

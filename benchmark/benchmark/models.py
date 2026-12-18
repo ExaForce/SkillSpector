@@ -17,7 +17,7 @@ class Unit:
     is_malicious: bool  # ground truth (always resolvable here)
     label: str | None = None  # fine taxonomy, set only when authoritatively known
     best_guess_label: str | None = None  # heuristic fallback when not confident
-    label_source: str = "unknown"  # inventory | classified | field | name | dir | corpus
+    label_source: str = "unknown"  # inventory | classified | field | name | dir | corpus | external
     attack_vector: str | None = None  # CI | PI | MIXED
     behavior: str | None = None  # B1..B15
     insertion_strategy: str | None = None
