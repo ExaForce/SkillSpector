@@ -359,15 +359,43 @@ def findings_text(findings: Sequence[Finding], root: pathlib.Path) -> str:
     return "\n".join(lines)
 
 
+def verifier_base_url(scanner_base_url: str | None) -> str | None:
+    """The verifier endpoint: ``..._BASE_URL`` if set, else the scanner's own endpoint.
+
+    bedrock-mantle serves the OpenAI models (Terra) only under ``/openai/v1``, while a nemotron scan uses
+    ``/v1``, so a mantle endpoint is moved to ``/openai/v1`` on the same host (same region and token).
+    """
+    if env := os.environ.get(BASE_URL_ENV_VAR):
+        return env
+    if scanner_base_url:
+        parts = urllib.parse.urlsplit(scanner_base_url)
+        host = parts.hostname or ""
+        if host.startswith("bedrock-mantle.") and host.endswith(".api.aws"):
+            return f"{parts.scheme}://{parts.netloc}/openai/v1"
+    return scanner_base_url
+
+
 def make_client():
-    """An OpenAI client for the verifier endpoint; ``openai`` is imported lazily."""
-    from openai import OpenAI
+    """The raw OpenAI client of a ``chat_models.ChatOpenAI`` built for the verifier endpoint.
+
+    Built through the provider module's ``ChatOpenAI`` symbol, read at call time, so a host that replaces
+    it to attach auth (agentguard injects its bedrock-mantle bearer token and usage hooks that way, and hands
+    the scanner only a placeholder key) covers the verifier's calls too.
+    """
+    from pydantic import SecretStr
 
     from skillspector.llm_utils import _resolve_llm_credentials
+    from skillspector.providers import chat_models
 
     api_key, base_url = _resolve_llm_credentials()
-    base_url = os.environ.get(BASE_URL_ENV_VAR) or base_url
-    return OpenAI(api_key=api_key, base_url=base_url, timeout=timeout(), max_retries=2)
+    llm = chat_models.ChatOpenAI(
+        model=os.environ.get(MODEL_ENV_VAR) or DEFAULT_MODEL,
+        base_url=verifier_base_url(base_url),
+        api_key=SecretStr(api_key),
+        timeout=timeout(),
+        max_retries=2,
+    )
+    return llm.root_client
 
 
 def timeout() -> float:

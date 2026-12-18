@@ -327,3 +327,57 @@ def test_breaker_check_survives_missing_openai(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "openai", None)  # import openai -> ImportError
     assert _verifier._is_unavailable_error(RuntimeError("model_not_found"), "m") is False
+
+
+# --- client: built through the provider's ChatOpenAI symbol, on the mantle /openai/v1 route ---
+
+
+@pytest.mark.parametrize(
+    ("scanner_url", "expected"),
+    [
+        (
+            "https://bedrock-mantle.us-east-2.api.aws/v1",
+            "https://bedrock-mantle.us-east-2.api.aws/openai/v1",
+        ),
+        (
+            "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+            "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+        ),
+        ("https://api.openai.com/v1", "https://api.openai.com/v1"),
+        (None, None),
+    ],
+)
+def test_verifier_base_url_moves_mantle_to_openai_route(monkeypatch, scanner_url, expected):
+    monkeypatch.delenv(_verifier.BASE_URL_ENV_VAR, raising=False)
+    assert _verifier.verifier_base_url(scanner_url) == expected
+
+
+def test_verifier_base_url_env_override_wins(monkeypatch):
+    monkeypatch.setenv(_verifier.BASE_URL_ENV_VAR, "https://proxy.example/v9")
+    assert (
+        _verifier.verifier_base_url("https://bedrock-mantle.us-east-2.api.aws/v1")
+        == "https://proxy.example/v9"
+    )
+
+
+def test_make_client_goes_through_the_provider_chat_model_symbol(monkeypatch):
+    """Hosts such as agentguard attach auth by replacing ``chat_models.ChatOpenAI``; the verifier must use it."""
+    from skillspector.providers import chat_models
+
+    seen = {}
+    raw = object()
+
+    def fake_chat_openai(**kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(root_client=raw)
+
+    monkeypatch.delenv(_verifier.BASE_URL_ENV_VAR, raising=False)
+    monkeypatch.setattr(chat_models, "ChatOpenAI", fake_chat_openai)
+    monkeypatch.setattr(
+        "skillspector.llm_utils._resolve_llm_credentials",
+        lambda: ("placeholder", "https://bedrock-mantle.us-east-2.api.aws/v1"),
+    )
+    assert _verifier.make_client() is raw
+    assert seen["base_url"] == "https://bedrock-mantle.us-east-2.api.aws/openai/v1"
+    assert seen["model"] == _verifier.DEFAULT_MODEL
+    assert "http_client" not in seen and "http_async_client" not in seen
