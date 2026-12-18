@@ -183,3 +183,59 @@ def test_health_flags_verifier_errors():
     # scans that were not verified do not dilute the fraction
     mixed = _verifier_db(["error"] + ["not_blocked"] * 9)
     assert any("(1/1)" in p for p in check_health(mixed, "r"))
+    # unavailable (endpoint does not serve Terra) counts as a verifier failure
+    probs = check_health(_verifier_db(["unavailable"] * 10), "r")
+    assert "verifier errors in 100.0% of verified scans (10/10) > 5%" in probs
+    probs = check_health(_verifier_db(["unavailable", "error"] + ["ok"] * 18), "r")
+    assert "verifier errors in 10.0% of verified scans (2/20) > 5%" in probs
+
+
+VERIFIER_CONFIG = (
+    '{"git_sha": "abc", "env": {"SKILLSPECTOR_EXA_VERIFIER_BASE_URL": "https://x/openai/v1"}}'
+)
+
+
+def _with_config(con, config, run_id="r"):
+    con.execute("UPDATE runs SET config_json = ? WHERE run_id = ?", [config, run_id])
+    return con
+
+
+def test_health_flags_missing_verifier_metadata_on_verifier_aware_run():
+    con = _with_config(_verifier_db(["not_blocked"] * 7 + [None] * 3), VERIFIER_CONFIG)
+    assert "verifier metadata missing in 3 of 10 scans" in check_health(con, "r")
+
+
+def test_health_missing_verifier_metadata_ignores_error_scans():
+    con = _with_config(_make_run(n=10, errors=2), VERIFIER_CONFIG)
+    con.execute(
+        "UPDATE classifications SET verifier_status = 'not_blocked' WHERE status <> 'Error'"
+    )
+    assert not any("metadata missing" in p for p in check_health(con, "r"))
+
+
+def test_health_verifier_metadata_present_not_flagged():
+    con = _with_config(_verifier_db(["not_blocked"] * 8 + ["ok", "disabled"]), VERIFIER_CONFIG)
+    assert check_health(con, "r") == []
+
+
+def test_health_verifier_metadata_not_checked_without_the_key():
+    for config in (None, "not json", '{"git_sha": "abc", "env": {}}', '["a"]', '{"env": null}'):
+        con = _with_config(_verifier_db([None] * 10), config)
+        assert check_health(con, "r") == [], config
+    # a static (no-LLM) run is not checked either
+    con = _make_run(use_llm=False, semantic=False, run_time=0.1)
+    _with_config(con, VERIFIER_CONFIG)
+    assert check_health(con, "r") == []
+
+
+def test_pooled_health_checks_verifier_metadata_only_on_aware_members():
+    con = _fresh_db()
+    _add_run(con, run_id="old", n=10)  # no config_json: NULL statuses not checked
+    _add_run(con, run_id="new", n=10, first=10)
+    _with_config(con, VERIFIER_CONFIG, run_id="new")
+    con.execute("UPDATE classifications SET verifier_status = 'not_blocked' WHERE run_id = 'new'")
+    assert check_health_pooled(con, ["old", "new"]) == []
+    con.execute(
+        "UPDATE classifications SET verifier_status = NULL WHERE run_id = 'new' AND unit_path = 'u10'"
+    )
+    assert "verifier metadata missing in 1 of 10 scans" in check_health_pooled(con, ["old", "new"])
