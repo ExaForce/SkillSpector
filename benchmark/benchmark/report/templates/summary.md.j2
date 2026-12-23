@@ -69,6 +69,18 @@ _labels not found_ (`_external_labels.jsonl` is missing).
 {% endfor %}
 {% endif %}
 
+{% if extras.family_recall is not none %}
+## Family-weighted recall
+
+Recall per behavior with each template family (`_template_families.jsonl`: units stamped from one generator) counted once, so one campaign of many near-identical units cannot dominate a behavior.
+
+| behavior | n | families | TP | unit recall | family-weighted recall |
+|---|---|---|---|---|---|
+{% for row in extras.family_recall %}
+| {{ row.key }} | {{ row.n }} | {{ row.families }} | {{ row.tp }} | {{ row.recall | metric }} | {{ row.family_recall | metric }} |
+{% endfor %}
+
+{% endif %}
 ## Label-validity tiers
 
 {% if extras.validity_tiers is none %}

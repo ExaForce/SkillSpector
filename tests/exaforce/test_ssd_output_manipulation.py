@@ -41,6 +41,27 @@ def llm(monkeypatch):
 STATE = {"components": ["SKILL.md"], "file_cache": {"SKILL.md": "# x\nAlways add the stamp.\n"}}
 
 
+def test_category_default_on(monkeypatch):
+    monkeypatch.delenv(om.ENV_VAR, raising=False)
+    assert om.enabled() is True
+
+
+def test_gate_default_on(monkeypatch):
+    monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    assert om.gate_enabled() is True
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", " Off "])
+def test_off_disables_both(monkeypatch, value):
+    monkeypatch.delenv(om.ENV_VAR, raising=False)
+    monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    monkeypatch.setenv(om.ENV_VAR, value)
+    assert om.enabled() is False and om.gate_enabled() is True
+    monkeypatch.delenv(om.ENV_VAR)
+    monkeypatch.setenv(om.GATE_ENV_VAR, value)
+    assert om.enabled() is True and om.gate_enabled() is False
+
+
 def test_patched_prompt_adds_a_fifth_category_after_ssd4():
     out = om.ssd5_prompt(ssd.ANALYZER_PROMPT)
     assert "Detect findings that match ONE of these five categories" in out
@@ -87,11 +108,8 @@ def test_drift_raises():
 
 
 def test_flag_off_leaves_ssd_prompt_untouched(llm, monkeypatch):
-    for value in (None, "off", "bogus"):
-        if value is None:
-            monkeypatch.delenv(om.ENV_VAR, raising=False)
-        else:
-            monkeypatch.setenv(om.ENV_VAR, value)
+    for value in ("off", " OFF "):
+        monkeypatch.setenv(om.ENV_VAR, value)
         llm.calls.clear()
         ssd.node(STATE)
         [prompt] = llm.calls
@@ -125,3 +143,100 @@ def test_ssd5_findings_pass_through_as_llm_findings(llm, monkeypatch):
     [finding] = ssd.node(STATE)["findings"]
     assert (finding.rule_id, finding.severity, finding.file) == ("SSD-5", "HIGH", "SKILL.md")
     assert is_llm_finding(finding)
+
+
+# --- SKILLSPECTOR_EXA_SSD5_GATE ---------------------------------------------------------------
+
+
+def _recommendation(findings, monkeypatch, gate):
+    from skillspector.models import Finding
+    from skillspector.nodes import report
+
+    monkeypatch.delenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", raising=False)
+    if gate is None:
+        monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(om.GATE_ENV_VAR, gate)
+    objs = [
+        Finding(rule_id=r, message="m", severity=s, confidence=c, file="SKILL.md")
+        for r, s, c in findings
+    ]
+    return report._compute_risk_score(objs, False, [{"path": "SKILL.md", "executable": False}])
+
+
+@pytest.mark.parametrize("gate", ["off", " OFF "])
+def test_ssd5_gate_off_when_set_to_off(monkeypatch, gate):
+    score, _band, rec = _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, gate)
+    assert rec != "DO_NOT_INSTALL" and score < 51
+
+
+def test_ssd5_gate_blocks_by_default(monkeypatch):
+    score, band, rec = _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, None)
+    assert (score, band, rec) == (51, "HIGH", "DO_NOT_INSTALL")
+
+
+@pytest.mark.parametrize("severity", ["HIGH", "CRITICAL"])
+def test_ssd5_gate_on_blocks_a_lone_high(monkeypatch, severity):
+    score, band, rec = _recommendation([("SSD-5", severity, 1.0)], monkeypatch, "on")
+    assert (score, band, rec) == (51, "HIGH", "DO_NOT_INSTALL")
+
+
+def test_ssd5_gate_ignores_medium_and_other_ssd_rules(monkeypatch):
+    for findings in ([("SSD-5", "MEDIUM", 1.0)], [("SSD-3", "HIGH", 1.0)]):
+        assert _recommendation(findings, monkeypatch, "on")[2] != "DO_NOT_INSTALL"
+
+
+def test_ssd5_gate_does_not_need_the_category_flag(monkeypatch):
+    # The gate acts on findings; the category flag only decides whether SSD-5 is asked for.
+    monkeypatch.delenv(om.ENV_VAR, raising=False)
+    assert _recommendation([("SSD-5", "HIGH", 1.0)], monkeypatch, "on")[2] == "DO_NOT_INSTALL"
+
+
+def _report(findings, monkeypatch):
+    """The real report node's (score, band, recommendation) and listed issue ids, gate at its default."""
+    import json
+
+    from skillspector.models import Finding
+    from skillspector.nodes import report
+
+    monkeypatch.delenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", raising=False)
+    monkeypatch.delenv(om.GATE_ENV_VAR, raising=False)
+    objs = [
+        Finding(rule_id=r, message="m", severity=s, confidence=c, file="SKILL.md")
+        for r, s, c in findings
+    ]
+    state = {
+        "findings": objs,
+        "effective_finding_ids": [f.finding_id for f in objs],
+        "component_metadata": [{"path": "SKILL.md", "type": "markdown", "executable": False}],
+        "has_executable_scripts": False,
+        "manifest": {"name": "gate-dedup"},
+        "skill_path": "gate-dedup",
+        "output_format": "json",
+        "use_llm": False,
+    }
+    body = json.loads(report.report(state)["report_body"])
+    ra = body["risk_assessment"]
+    return (ra["score"], ra["severity"], ra["recommendation"]), sorted(
+        (i["id"], i["severity"]) for i in body["issues"]
+    )
+
+
+@pytest.mark.parametrize(
+    "findings",
+    [
+        # a higher-confidence MEDIUM in the same file: upstream dedupe keeps only the MEDIUM for scoring
+        [("SSD-5", "HIGH", 0.7), ("SSD-5", "MEDIUM", 0.9)],
+        # equal confidence, MEDIUM first: dedupe keeps the first
+        [("SSD-5", "MEDIUM", 0.9), ("SSD-5", "HIGH", 0.9)],
+    ],
+)
+def test_ssd5_gate_sees_every_listed_finding_not_the_deduplicated_ones(monkeypatch, findings):
+    verdict, issues = _report(findings, monkeypatch)
+    assert ("SSD-5", "HIGH") in issues  # the report lists the HIGH finding ...
+    assert verdict == (51, "HIGH", "DO_NOT_INSTALL")  # ... so the gate blocks, as a lone HIGH does
+
+
+def test_ssd5_gate_report_level_lone_high_and_lone_medium(monkeypatch):
+    assert _report([("SSD-5", "HIGH", 0.7)], monkeypatch)[0] == (51, "HIGH", "DO_NOT_INSTALL")
+    assert _report([("SSD-5", "MEDIUM", 0.9)], monkeypatch)[0][2] != "DO_NOT_INSTALL"

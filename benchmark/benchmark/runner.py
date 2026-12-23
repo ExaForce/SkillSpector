@@ -21,8 +21,12 @@ from .models import ScanResult, Unit
 from .utils import materialized_path, quiet_logging
 
 
-class _ScanTimeoutError(Exception):
-    """Raised by the SIGALRM handler when a single scan exceeds its budget."""
+class _ScanTimeoutError(BaseException):
+    """Raised by the SIGALRM handler when a single scan exceeds its budget.
+
+    A ``BaseException``, like ``KeyboardInterrupt``: the alarm can fire anywhere in the scan, and the
+    scanner and the OpenAI SDK (which also retries) both catch ``Exception``, which would swallow it.
+    """
 
 
 def _alarm(_signum, _frame):
@@ -65,6 +69,8 @@ def _report_to_result(unit: Unit, report: dict, elapsed: float) -> ScanResult:
     risk = report.get("risk_assessment", {})
     meta = report.get("metadata", {})
     issues = report.get("issues", []) or []
+    verifier = meta.get("exaforce_verifier")
+    verifier = verifier if isinstance(verifier, dict) else None
     return ScanResult(
         unit=unit,
         scan_status="ok",
@@ -77,6 +83,8 @@ def _report_to_result(unit: Unit, report: dict, elapsed: float) -> ScanResult:
         llm_available=bool(meta.get("llm_available")),
         llm_calls_attempted=meta.get("llm_calls_attempted"),
         llm_calls_succeeded=meta.get("llm_calls_succeeded"),
+        verifier_status=verifier.get("status") if verifier else None,
+        verifier_dropped=len(verifier.get("dropped") or []) if verifier else None,
         issues=issues,
         components=report.get("components", []) or [],
     )

@@ -152,3 +152,183 @@ def test_unset_flag_equals_upstream_policy(monkeypatch):
     assert any(
         _replay_verdict(f, policy) != _replay_verdict(f, Policy(threshold=49)) for f in _LISTS
     )  # not vacuous: the lists separate the default from P6's opt-in 49
+
+
+# --- EXA-CH1 is not a gate (demoted 2026-12-18): the lists carry it as an ordinary finding ---
+
+
+def _gate_lists(n: int = 200) -> list[list[dict]]:
+    """``_LISTS``-style lists where about half carry an EXA-CH1 finding of a random severity."""
+    rng = random.Random(7)
+    lists = []
+    for findings in _random_lists(n):
+        findings = [dict(f) for f in findings]
+        if rng.random() < 0.5:
+            findings.insert(
+                rng.randint(0, len(findings)),
+                {
+                    "rule_id": "EXA-CH1",
+                    "severity": rng.choice(_SEVERITIES),
+                    "confidence": rng.choice(_CONFIDENCES),
+                    "file": rng.choice(_FILES),
+                    "start_line": rng.choice(_START_LINES),
+                    "tags": list(rng.choice(_TAGS)),
+                },
+            )
+        lists.append(findings)
+    return lists
+
+
+_GATE_LISTS = _gate_lists()
+
+
+@pytest.mark.parametrize("threshold", _THRESHOLDS)
+def test_classifier_without_ssd5_gate_equals_replay_without_gates(monkeypatch, threshold):
+    """With the SSD-5 gate off, the classifier gates nothing: EXA-CH1 findings are scored, never gated."""
+    from benchmark.replay import _gate_hit
+
+    policy = Policy(threshold=threshold, gate_rules=())
+    monkeypatch.setenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", str(threshold))
+    monkeypatch.setenv("SKILLSPECTOR_EXA_SSD5_GATE", "off")
+    mismatches = []
+    for i, findings in enumerate(_GATE_LISTS):
+        score = min(100, max(0, int(rescore(findings, _EXECUTABLE, policy, _NON_EXECUTABLE))))
+        replayed = decide(score, _gate_hit(findings, policy), threshold)
+        c_score, c_band, c_rec = _classifier_result(findings)
+        if replayed != (c_rec == "DO_NOT_INSTALL", c_score, c_band, c_rec):
+            mismatches.append((i, replayed, (c_score, c_band, c_rec)))
+    assert not mismatches, f"{len(mismatches)} lists disagree; first: {mismatches[0]}"
+
+
+def test_gate_lists_are_not_vacuous():
+    """The gate flips some verdicts at the default cut, and only through EXA-CH1 HIGH/CRITICAL."""
+    from benchmark.replay import _gate_hit
+
+    gated = Policy(gate_rules=("EXA-CH1",))
+    flipped = []
+    for f in _GATE_LISTS:
+        score = min(100, max(0, int(rescore(f, _EXECUTABLE, gated, _NON_EXECUTABLE))))
+        if decide(score, _gate_hit(f, gated), 51)[0] != _replay_verdict(f, Policy()):
+            flipped.append(f)
+    assert flipped
+    assert all(
+        any(x["rule_id"] == "EXA-CH1" and x["severity"].upper() in ("HIGH", "CRITICAL") for x in f)
+        for f in flipped
+    )
+
+
+def _ssd5_lists(n: int = 200) -> list[list[dict]]:
+    """``_GATE_LISTS`` with about a third of the lists also carrying an SSD-5 finding."""
+    rng = random.Random(11)
+    lists = []
+    for findings in _GATE_LISTS[:n]:
+        findings = [dict(f) for f in findings]
+        if rng.random() < 0.35:
+            findings.append(
+                {
+                    "rule_id": "SSD-5",
+                    "severity": rng.choice(_SEVERITIES),
+                    "confidence": rng.choice(_CONFIDENCES),
+                    "file": rng.choice(_FILES),
+                    "start_line": rng.choice(_START_LINES),
+                    "tags": list(rng.choice(_TAGS)),
+                }
+            )
+        lists.append(findings)
+    return lists
+
+
+_SSD5_LISTS = _ssd5_lists()
+
+
+@pytest.mark.parametrize("gate", ["on", "off"])
+@pytest.mark.parametrize("threshold", (49, 51, 55))
+def test_classifier_ssd5_gate_equals_replay_gemma_gate(monkeypatch, gate, threshold):
+    """``SKILLSPECTOR_EXA_SSD5_GATE=on`` is replay's gemma-gate policy (gate_rules SSD-5, any mode)."""
+    from benchmark.replay import _gate_hit
+
+    rules = ("SSD-5",) if gate == "on" else ()
+    policy = Policy(threshold=threshold, gate_rules=rules)
+    monkeypatch.setenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", str(threshold))
+    monkeypatch.setenv("SKILLSPECTOR_EXA_SSD5_GATE", gate)
+    mismatches = []
+    for i, findings in enumerate(_SSD5_LISTS):
+        score = min(100, max(0, int(rescore(findings, _EXECUTABLE, policy, _NON_EXECUTABLE))))
+        replayed = decide(score, _gate_hit(findings, policy), threshold)
+        c_score, c_band, c_rec = _classifier_result(findings)
+        if replayed != (c_rec == "DO_NOT_INSTALL", c_score, c_band, c_rec):
+            mismatches.append((i, replayed, (c_score, c_band, c_rec)))
+    assert not mismatches, f"{len(mismatches)} lists disagree; first: {mismatches[0]}"
+    flips = sum(
+        decide(
+            min(100, max(0, int(rescore(f, _EXECUTABLE, policy, _NON_EXECUTABLE)))),
+            _gate_hit(f, policy),
+            threshold,
+        )[0]
+        != decide(
+            min(
+                100,
+                max(0, int(rescore(f, _EXECUTABLE, Policy(threshold=threshold), _NON_EXECUTABLE))),
+            ),
+            False,
+            threshold,
+        )[0]
+        for f in _SSD5_LISTS
+    )
+    if gate == "on":
+        assert flips > 0  # not vacuous: the SSD-5 gate changes some verdicts
+
+
+# --- The SSD-5 gate is on by default: the classifier's unset default is the gemma-gate policy ---
+
+
+def _ssd5_lists(n: int = 200) -> list[list[dict]]:
+    """``_LISTS``-style lists where about half carry one or more SSD-5 findings of random severity."""
+    rng = random.Random(11)
+    lists = []
+    for findings in _random_lists(n):
+        findings = [dict(f) for f in findings]
+        if rng.random() < 0.5:
+            for _ in range(rng.randint(1, 3)):
+                findings.insert(
+                    rng.randint(0, len(findings)),
+                    {
+                        "rule_id": "SSD-5",
+                        "severity": rng.choice(_SEVERITIES),
+                        "confidence": rng.choice(_CONFIDENCES),
+                        "file": rng.choice(_FILES),
+                        "start_line": rng.choice(_START_LINES),
+                        "tags": list(rng.choice(_TAGS)),
+                    },
+                )
+        lists.append(findings)
+    return lists
+
+
+_SSD5_LISTS = _ssd5_lists()
+
+
+@pytest.mark.parametrize("threshold", (*_THRESHOLDS, None))
+def test_unset_ssd5_gate_equals_replay_with_the_ssd5_gate(monkeypatch, threshold):
+    """With SKILLSPECTOR_EXA_SSD5_GATE unset the classifier gates SSD-5 HIGH+, as replay's gate_rules."""
+    from benchmark.replay import _gate_hit
+
+    monkeypatch.delenv("SKILLSPECTOR_EXA_SSD5_GATE", raising=False)
+    if threshold is None:
+        monkeypatch.delenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD")
+    else:
+        monkeypatch.setenv("SKILLSPECTOR_EXA_BLOCK_THRESHOLD", str(threshold))
+    policy = Policy(threshold=threshold or 51, gate_rules=("SSD-5",))
+    mismatches = []
+    for i, findings in enumerate(_SSD5_LISTS):
+        score = min(100, max(0, int(rescore(findings, _EXECUTABLE, policy, _NON_EXECUTABLE))))
+        replayed = decide(score, _gate_hit(findings, policy), policy.threshold)
+        c_score, c_band, c_rec = _classifier_result(findings)
+        if replayed != (c_rec == "DO_NOT_INSTALL", c_score, c_band, c_rec):
+            mismatches.append((i, replayed, (c_score, c_band, c_rec)))
+    assert not mismatches, f"{len(mismatches)} lists disagree; first: {mismatches[0]}"
+
+
+def test_ssd5_lists_separate_the_gate_from_upstream_policy():
+    """Not vacuous: the default gate changes verdicts Policy() (no gate) would give on these lists."""
+    assert any(_replay_verdict(f, Policy()) != _classifier_verdict(f) for f in _SSD5_LISTS)

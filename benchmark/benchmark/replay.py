@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 import subprocess
 import uuid
@@ -28,6 +29,8 @@ import click
 
 from .config import MALICIOUS_RECOMMENDATION
 from .db import column_or_null, open_db, resolve_run_id
+
+logger = logging.getLogger(__name__)
 
 # Mirrors src/skillspector/nodes/report.py `_SEVERITY_POINTS`, `_DIMINISHING_WEIGHTS`,
 # `_MAX_OCCURRENCES_PER_RULE`, `_RISK_SEVERITY_BANDS`, `_RISK_RECOMMENDATION` and the
@@ -63,8 +66,12 @@ _CLASSIFICATION_COLUMNS = {
     "num_issues": "INTEGER",
     "llm_calls_attempted": "INTEGER",
     "llm_calls_succeeded": "INTEGER",
+    "verifier_status": "VARCHAR",
+    "verifier_dropped": "INTEGER",
 }
 REPLAY_STATUS = "Replay"
+# verifier_status of a unit a replay blocks that the source run never showed to Terra
+UNREVIEWED_STATUS = "unreviewed"
 GATE_MIN_SCORE = 51  # P1: a gate hit scores max(score, 51), the HIGH band floor
 
 
@@ -346,12 +353,91 @@ def clamped_scores_reason(con, run_id: str) -> str | None:
     return None
 
 
-def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
+# First scanner sha with the scanner-side gate-rule registry (``_score_patches.register_gate_rule``).
+# A run on it or later stores ``max(score, 51)`` for a gate hit; runs record their gates since
+# ``scanner_gate_rules`` was added to ``config_json``.
+_GATE_REGISTRY_FROM = "caa8f9e0"
+
+# verifier_status values of a scan where the Terra cascade was off.
+_VERIFIER_OFF = ("disabled", "no_llm")
+
+
+def source_gate_rules(con, run_id: str) -> tuple[str, ...]:
+    """The scanner-side gate rules that clamped ``run_id``'s stored scores (``max(score, 51)`` on a hit).
+
+    From ``config_json['scanner_gate_rules']`` when recorded. A replay run carries none (one under
+    gate rules is refused by :func:`clamped_scores_reason`). An unrecorded scan from before
+    ``_GATE_REGISTRY_FROM`` (or one git cannot place) had none; an unrecorded scan from after it
+    raises ``SystemExit``, because which units the scanner clamped cannot be known.
+    """
+    row = con.execute(
+        f"SELECT {column_or_null(con, 'runs', 'config_json')} FROM runs WHERE run_id = ?",
+        [run_id],
+    ).fetchone()
+    cfg = json.loads(row[0]) if row and row[0] else {}
+    if "replay_of" in cfg:
+        return ()
+    if "scanner_gate_rules" in cfg:
+        return tuple(cfg["scanner_gate_rules"] or ())
+    sha = (cfg.get("git_sha") or "").removesuffix("-dirty")
+    if sha and _git_is_ancestor(_GATE_REGISTRY_FROM, sha):
+        raise SystemExit(
+            f"refusing to replay: run {run_id} was scanned at {sha}, which has scanner-side gate "
+            "rules, but its config_json does not record which gate rules were on, so the units "
+            "whose stored score a gate clamped to 51 cannot be told apart; re-run it"
+        )
+    return ()
+
+
+def verifier_aware_reason(con, run_id: str) -> str | None:
+    """Why ``run_id``'s stored scores are post-Terra (the cascade ran), or None.
+
+    The stored issues and scores are what was left after Terra reviewed the units the first pass
+    blocked, and only those. A policy that blocks another unit has no Terra verdict for it, and one
+    that unblocks a unit cannot restore the findings Terra dropped, so neither can be replayed.
+    """
+    (n,) = con.execute(
+        f"SELECT count(*) FROM classifications WHERE run_id = ? AND "  # noqa: S608
+        f"{column_or_null(con, 'classifications', 'verifier_status')} IS NOT NULL AND "
+        f"{column_or_null(con, 'classifications', 'verifier_status')} NOT IN "
+        f"({', '.join('?' for _ in _VERIFIER_OFF)})",
+        [run_id, *_VERIFIER_OFF],
+    ).fetchone()
+    if not n:
+        return None
+    return (
+        f"run {run_id} ran the Terra verifier cascade on {n} units: its stored scores and issues "
+        "are post-Terra, and Terra only reviewed units its first pass blocked, so a policy that "
+        "changes which units block has no Terra verdict for the units it newly blocks"
+    )
+
+
+def _unclamped(stored: int | None, findings, executable, non_executable, gates) -> int | None:
+    """``stored`` with the scanner gate's clamp undone: a gate hit stored at 51 gets its recomputed raw score.
+
+    The raw score is upstream's formula on the stored issues (:func:`rescore` under ``Policy()``),
+    which matches the scanner's own for all but a few percent of units (upstream dedupe).
+    """
+    if not gates or stored != GATE_MIN_SCORE or not _gate_hit(findings, Policy(gate_rules=gates)):
+        return stored
+    raw = min(100, max(0, int(rescore(findings, executable, Policy(), non_executable))))
+    return min(raw, stored)
+
+
+def replay_run(
+    con, src_run: str, policy: Policy, description: str, *, allow_unverified: bool = False
+) -> str:
     """Write ``src_run`` re-decided under ``policy`` as a new run; return its run id.
 
     Copies the run's ``units``, ``issues`` and ``components``. Each scanned unit's
     classification gets the replayed score and verdict (status ``Replay``); units the
     source run recorded as errors stay errors with no verdict.
+
+    A unit the scanner's own gate (:func:`source_gate_rules`) clamped to 51 is replayed from its
+    recomputed raw score, so a policy without that gate sees the gate-off verdict. A run that ran
+    the Terra cascade (:func:`verifier_aware_reason`) is replayed only under the scanner's own
+    policy (cut 51, its gate rules), unless ``allow_unverified``: then units newly blocked get
+    ``verifier_status`` ``unreviewed`` and the run's ``config_json`` has ``unverified_blocks``.
     """
     src = con.execute(
         "SELECT dataset_path, provider, model, region, use_llm, workers, sample_limit "
@@ -362,6 +448,17 @@ def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
         raise SystemExit(f"run id {src_run!r} not found")
     if reason := clamped_scores_reason(con, src_run):
         raise SystemExit(f"refusing to replay: {reason}; replay needs raw scores (cut 51)")
+    gates = source_gate_rules(con, src_run)
+    scanner_policy = Policy(gate_rules=gates)
+    unverified = False
+    if policy != scanner_policy and (reason := verifier_aware_reason(con, src_run)):
+        if not allow_unverified:
+            raise SystemExit(
+                f"refusing to replay: {reason}; only the scanner's own policy "
+                f"({asdict(scanner_policy)}) replays it faithfully (allow_unverified overrides)"
+            )
+        logger.warning("replaying without Terra review: %s", reason)
+        unverified = True
     if policy.gate_mode == "confirmed" and policy.gate_rules:
         _require_tags(con, src_run)
 
@@ -396,17 +493,21 @@ def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
     rows = []
     for (
         unit, classification, is_malicious, risk_score, risk_severity,
-        run_time, status, error, num_issues, attempted, succeeded,
+        run_time, status, error, num_issues, attempted, succeeded, v_status, v_dropped,
     ) in con.execute(
         "SELECT unit_path, classification, is_malicious, risk_score, risk_severity, run_time, "
-        "status, error, num_issues, llm_calls_attempted, llm_calls_succeeded "
+        "status, error, num_issues, llm_calls_attempted, llm_calls_succeeded, "
+        "verifier_status, verifier_dropped "
         "FROM classifications WHERE run_id = ?",
         [src_run],
     ).fetchall():  # fmt: skip
         if status != "Error" and is_malicious is not None:
             unit_findings = findings.get(unit, [])
+            stored = _unclamped(
+                risk_score, unit_findings, executable[unit], non_executable[unit], gates
+            )
             score = _replayed_score(
-                risk_score, unit_findings, executable[unit], non_executable[unit], policy
+                stored, unit_findings, executable[unit], non_executable[unit], policy
             )
             gated = _gate_hit(unit_findings, policy)
             if gated:
@@ -416,16 +517,21 @@ def replay_run(con, src_run: str, policy: Policy, description: str) -> str:
             # here only when the source score was in the LOW band.
             if rec == "SAFE" and classification == "CAUTION" and risk_severity == "LOW":
                 rec = "CAUTION"
+            if unverified and predicted and not is_malicious:
+                v_status = UNREVIEWED_STATUS  # blocked now, never shown to Terra
             classification, is_malicious, risk_score, risk_severity, status = (
                 rec, predicted, score, band, REPLAY_STATUS,
             )  # fmt: skip
         rows.append(dict(zip(_CLASSIFICATION_COLUMNS, (
             new_run, unit, classification, is_malicious, risk_score, risk_severity,
-            run_time, status, error, num_issues, attempted, succeeded,
+            run_time, status, error, num_issues, attempted, succeeded, v_status, v_dropped,
         ), strict=True)))  # fmt: skip
 
     now = datetime.now(UTC)
-    config = json.dumps({"replay_of": src_run, "policy": asdict(policy)})
+    cfg: dict = {"replay_of": src_run, "policy": asdict(policy)}
+    if unverified:
+        cfg["unverified_blocks"] = True
+    config = json.dumps(cfg)
     con.execute("BEGIN TRANSACTION")
     try:
         con.execute(
@@ -500,7 +606,13 @@ def _confusion(con, run_id: str) -> dict[str, int]:
     "gate_mode ('any' | 'confirmed'), doc_medium_cap.",
 )
 @click.option("--description", default=None, help="runs.description of the synthetic run.")
-def main(db_path, run, policy_json, description):
+@click.option(
+    "--allow-unverified",
+    is_flag=True,
+    help="Replay a Terra-verified run under a policy other than the scanner's own anyway; units "
+    "newly blocked get verifier_status 'unreviewed' (their Terra verdict is unknown).",
+)
+def main(db_path, run, policy_json, description, allow_unverified):
     """Replay RUN in DB under --policy and record the result as a new synthetic run."""
     policy = parse_policy(policy_json)
     con, _, _ = open_db(db_path, None)
@@ -508,7 +620,7 @@ def main(db_path, run, policy_json, description):
         src = resolve_run_id(con, run)
         if description is None:
             description = f"replay of {src}: {policy_json}"
-        new_run = replay_run(con, src, policy, description)
+        new_run = replay_run(con, src, policy, description, allow_unverified=allow_unverified)
         old, new = _confusion(con, src), _confusion(con, new_run)
     finally:
         con.close()

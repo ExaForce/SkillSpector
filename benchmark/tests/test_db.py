@@ -28,6 +28,8 @@ def _fresh_db():
 _MIGRATED_COLUMNS = {
     ("classifications", "llm_calls_attempted"),
     ("classifications", "llm_calls_succeeded"),
+    ("classifications", "verifier_status"),
+    ("classifications", "verifier_dropped"),
     ("issues", "tags"),
     ("runs", "config_json"),
 }
@@ -150,6 +152,18 @@ def test_record_result_persists_finding_tags():
         "SELECT count(*) FROM issues WHERE list_contains(tags, 'llm-unconfirmed')"
     ).fetchone()[0]
     assert unconfirmed == 1
+
+
+def test_record_result_persists_verifier_columns():
+    from benchmark.db import record_result
+
+    con = _fresh_db()
+    res = _scan_with_issue(None)
+    res.verifier_status, res.verifier_dropped = "ok", 2
+    record_result(con, "r", res, no_llm=False)
+    assert con.execute(
+        "SELECT verifier_status, verifier_dropped FROM classifications"
+    ).fetchone() == ("ok", 2)
 
 
 def test_open_db_adds_issue_tags_column_to_an_older_db(tmp_path):

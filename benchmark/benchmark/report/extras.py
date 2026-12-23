@@ -1,15 +1,16 @@
-"""Extra per-run report sections: health, STB split, validity tiers, attribution, FP by size.
+"""Extra per-run report sections: health, STB split, validity tiers, attribution, FP by size, families.
 
 Data only -- rendering lives in ``render`` and the templates. The label-dependent
 sections read the dataset's label files from ``<runs.dataset_path>/Skills/``:
 
 - ``_external_labels.jsonl``: SkillTrustBench vs rest (``stb_split``);
 - ``_boundary_labels.jsonl``: label-validity tiers (``validity_tiers``);
-- ``_skillharm_injected.jsonl``: SkillHarm attributed recall (``skillharm_attributed``).
+- ``_skillharm_injected.jsonl``: SkillHarm attributed recall (``skillharm_attributed``);
+- ``_template_families.jsonl`` (optional): family-weighted recall per behavior (``family_recall``).
 
 Each section is ``None`` when its own label file is missing, so one absent file
-degrades only that section. ``labels_found`` is True only when all three files
-exist. ``health`` and ``fp_by_size`` need no labels and are always computed.
+degrades only that section. ``labels_found`` is True only when the first three files
+exist (the families file is optional and generated, see ``family_recall``). ``health`` and ``fp_by_size`` need no labels and are always computed.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ EXTERNAL_LABELS = "_external_labels.jsonl"
 BOUNDARY_LABELS = "_boundary_labels.jsonl"
 SKILLHARM_INJECTED = "_skillharm_injected.jsonl"
 LABEL_FILES = (EXTERNAL_LABELS, BOUNDARY_LABELS, SKILLHARM_INJECTED)
+TEMPLATE_FAMILIES = "_template_families.jsonl"
+NO_BEHAVIOR = "(no behavior)"
 
 STB_SOURCE = "SkillTrustBench"
 STB_KEYS = (STB_SOURCE, "non-STB")
@@ -70,6 +73,25 @@ class AttributedRecall:
 
 
 @dataclass
+class FamilyRecall:
+    """One behavior's recall, per unit and with each template family counted once.
+
+    A template family is a set of units stamped from one generator (``_template_families.jsonl``);
+    83 near-identical units of one campaign otherwise weigh 83 times. ``n`` is the behavior's
+    malicious units with a verdict (TP + FN; errors excluded) and ``families`` the families among
+    them. ``family_recall`` is the mean, over those families, of the share of the family caught.
+    A unit missing from the families file is its own family.
+    """
+
+    key: str
+    n: int
+    families: int
+    tp: int
+    recall: float | None
+    family_recall: float | None
+
+
+@dataclass
 class Extras:
     health: list[str]
     stb_split: list[Breakdown] | None
@@ -78,6 +100,7 @@ class Extras:
     fp_by_size: list[Breakdown]
     splits: list[Breakdown] | None
     labels_found: bool
+    family_recall: list[FamilyRecall] | None = None
 
 
 def _tally(keyed: Iterable[tuple[str, str]], order: Iterable[str] = ()) -> list[Breakdown]:
@@ -182,6 +205,39 @@ def _skillharm_attributed(con, run_id: str, injected: pathlib.Path) -> Attribute
     )
 
 
+def _family_recall(con, run_id: str, families_path: pathlib.Path) -> list[FamilyRecall]:
+    family = {
+        r["unit_path"]: r["family"]
+        for r in rows(con, "SELECT unit_path, family FROM read_json_auto(?)", [str(families_path)])
+    }
+    by_behavior: dict[str, dict[str, list[bool]]] = {}
+    for r in rows(
+        con,
+        "SELECT unit_path, behavior, outcome FROM evaluation"
+        " WHERE run_id = ? AND truth_malicious AND outcome IN ('TP', 'FN')",
+        [run_id],
+    ):
+        fam = family.get(r["unit_path"], r["unit_path"])
+        by_behavior.setdefault(r["behavior"] or NO_BEHAVIOR, {}).setdefault(fam, []).append(
+            r["outcome"] == "TP"
+        )
+    out = []
+    for behavior, fams in by_behavior.items():
+        caught = [x for members in fams.values() for x in members]
+        out.append(
+            FamilyRecall(
+                key=behavior,
+                n=len(caught),
+                families=len(fams),
+                tp=sum(caught),
+                recall=sum(caught) / len(caught),
+                family_recall=sum(sum(m) / len(m) for m in fams.values()) / len(fams),
+            )
+        )
+    out.sort(key=lambda f: (f.key == NO_BEHAVIOR, -f.n, f.key))
+    return out
+
+
 def load_extras(con, run_id: str, split_file: pathlib.Path | None) -> Extras:
     """Gather the extra report sections for one run (see the module docstring)."""
     outcomes = rows(
@@ -211,6 +267,7 @@ def load_extras(con, run_id: str, split_file: pathlib.Path | None) -> Extras:
     )
     skills = pathlib.Path(dataset) / "Skills" if dataset else None
     present = {f: skills / f for f in LABEL_FILES if skills and (skills / f).is_file()}
+    families_path = skills / TEMPLATE_FAMILIES if skills else None
 
     splits = None
     if split_file is not None:
@@ -239,4 +296,9 @@ def load_extras(con, run_id: str, split_file: pathlib.Path | None) -> Extras:
         fp_by_size=fp_by_size,
         splits=splits,
         labels_found=len(present) == len(LABEL_FILES),
+        family_recall=(
+            _family_recall(con, run_id, families_path)
+            if families_path is not None and families_path.is_file()
+            else None
+        ),
     )

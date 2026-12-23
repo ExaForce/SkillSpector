@@ -1,5 +1,13 @@
-"""Run-health gate: flag runs poisoned or degraded by dropped LLM calls or errors."""
+"""Run-health gate: flag runs poisoned or degraded by dropped LLM calls or errors.
 
+Verifier checks: ``unavailable`` (the endpoint does not serve Terra) counts as a verifier error, so a run
+where Terra is unreachable fails. An LLM run whose ``runs.config_json`` env records
+``SKILLSPECTOR_EXA_VERIFIER_BASE_URL`` (a verifier-aware benchmark run) must carry verifier metadata on
+every successfully scanned unit; a NULL ``verifier_status`` there means the verifier never ran (e.g. the
+report-node patch is not wired into the compiled graph). Runs without that key are not checked.
+"""
+
+import json
 import sys
 
 import click
@@ -8,8 +16,22 @@ from .db import column_or_null
 
 MAX_DROPPED_FRACTION = 0.10
 MAX_ERROR_FRACTION = 0.01
+MAX_VERIFIER_ERROR_FRACTION = 0.05
 MIN_MEDIAN_RUN_TIME = 3.0
 SEMANTIC_PREFIXES = ("SSD-", "SDI-", "SQP-")
+VERIFIER_URL_ENV = "SKILLSPECTOR_EXA_VERIFIER_BASE_URL"
+VERIFIER_FAILED = ("error", "unavailable")
+
+
+def _verifier_aware(config_json) -> bool:
+    """True when a run's stored config records the verifier endpoint; missing or invalid JSON is False."""
+    if not config_json:
+        return False
+    try:
+        env = json.loads(config_json).get("env")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return isinstance(env, dict) and VERIFIER_URL_ENV in env
 
 
 def check_health(con, run_id: str) -> list[str]:
@@ -25,14 +47,15 @@ def check_health_pooled(con, run_ids: list[str]) -> list[str]:
     if not run_ids:
         raise ValueError("no run ids")
     marks = ", ".join("?" * len(run_ids))
-    use = dict(
-        con.execute(
-            f"SELECT run_id, use_llm FROM runs WHERE run_id IN ({marks})", run_ids
-        ).fetchall()
-    )
+    config_json = column_or_null(con, "runs", "config_json")
+    rows = con.execute(
+        f"SELECT run_id, use_llm, {config_json} FROM runs WHERE run_id IN ({marks})", run_ids
+    ).fetchall()
+    use = {r: u for r, u, _ in rows}
     for r in run_ids:
         if r not in use:
             raise KeyError(r)
+    verifier_runs = [r for r, u, cfg in rows if u and _verifier_aware(cfg)]
     use_llm = any(bool(use[r]) for r in run_ids)
 
     attempted = column_or_null(con, "classifications", "llm_calls_attempted")
@@ -73,6 +96,31 @@ def check_health_pooled(con, run_ids: list[str]) -> list[str]:
             f"ERROR outcomes in {errors / total:.1%} of scans ({errors}/{total})"
             f" > {MAX_ERROR_FRACTION:.0%}"
         )
+
+    vstatus = column_or_null(con, "classifications", "verifier_status")
+    failed = ", ".join(f"'{s}'" for s in VERIFIER_FAILED)
+    verified, verr = con.execute(
+        f"SELECT count(*) FILTER (WHERE {vstatus} IN ('ok', 'refused', {failed})),"
+        f" count(*) FILTER (WHERE {vstatus} IN ({failed}))"
+        f" FROM classifications WHERE run_id IN ({marks})",
+        run_ids,
+    ).fetchone()
+    if verified and verr / verified > MAX_VERIFIER_ERROR_FRACTION:
+        problems.append(
+            f"verifier errors in {verr / verified:.1%} of verified scans ({verr}/{verified})"
+            f" > {MAX_VERIFIER_ERROR_FRACTION:.0%}"
+        )
+
+    if verifier_runs:
+        vmarks = ", ".join("?" * len(verifier_runs))
+        n, m = con.execute(
+            f"SELECT count(*), count(*) FILTER (WHERE {vstatus} IS NULL)"
+            f" FROM classifications WHERE run_id IN ({vmarks})"
+            " AND status IS DISTINCT FROM 'Error' AND is_malicious IS NOT NULL",
+            verifier_runs,
+        ).fetchone()
+        if m:
+            problems.append(f"verifier metadata missing in {m} of {n} scans")
 
     if use_llm and run_times_n > 0 and median < MIN_MEDIAN_RUN_TIME:
         problems.append(f"median run_time {median:.2f}s < {MIN_MEDIAN_RUN_TIME:g}s on an LLM run")
