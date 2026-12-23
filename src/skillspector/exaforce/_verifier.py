@@ -31,13 +31,17 @@ per-process circuit breaker trips with one warning; every later call in the proc
 context-length errors do not trip it.
 
 ``SKILLSPECTOR_EXA_VERIFIER=off`` disables it; ``..._MODEL``, ``..._BASE_URL`` and ``..._TIMEOUT`` (seconds,
-default 120; a non-numeric or non-positive value means the default) override the model, endpoint and client
-timeout. Without ``..._BASE_URL`` the verifier uses only the key and endpoint the scanner's own provider
+default 60; a non-numeric or non-positive value means the default) override the model, endpoint and the time
+budget of the whole verification, retries included. The budget comes on top of the first pass, inside the
+host's own scan limit (300 s in agentguard and the benchmark); the slowest of about 3,200 recorded Terra calls
+took 36 s. Without ``..._BASE_URL`` the verifier uses only the key and endpoint the scanner's own provider
 already uses over the OpenAI wire (``openai``, ``nv_build``/``nv_inference``); under any other provider it
 is ``unavailable`` and sends nothing.
 
 Untrusted text (file bodies, paths, quotes) cannot open or close the prompt's ``<findings>``, ``<skill>``
-or ``<file>`` blocks: those tags are neutralised in it, and paths and locations are kept to one line.
+or ``<file>`` blocks: those tags are neutralised in it, and paths and locations are kept to one line. An LLM
+finding's ``rule_id`` is free text from the first-pass model, which the package can steer, so only a known id or
+one with the shape of an id is shown (:func:`shown_rule_id`).
 """
 
 from __future__ import annotations
@@ -56,6 +60,8 @@ from typing import Any, Literal
 from skillspector.models import Finding
 from skillspector.nodes.build_context import _SKIP_DIRS
 
+from ._flags import flag_enabled
+
 logger = logging.getLogger(__name__)
 
 ENV_VAR = "SKILLSPECTOR_EXA_VERIFIER"
@@ -63,7 +69,9 @@ MODEL_ENV_VAR = "SKILLSPECTOR_EXA_VERIFIER_MODEL"
 BASE_URL_ENV_VAR = "SKILLSPECTOR_EXA_VERIFIER_BASE_URL"
 TIMEOUT_ENV_VAR = "SKILLSPECTOR_EXA_VERIFIER_TIMEOUT"
 DEFAULT_MODEL = "openai.gpt-5.6-terra"
-DEFAULT_TIMEOUT = 120.0
+DEFAULT_TIMEOUT = 60.0
+CONNECT_TIMEOUT = 5.0
+RETRY_DELAYS = (1.0, 4.0)  # seconds before the 2nd and 3rd attempt
 CHAR_CAP = 2_000_000
 DROP_EXT = {".xsd"}
 DOC_EXT = {".md", ".txt", ".rst"}
@@ -248,7 +256,21 @@ class VerifierResult:
 
 
 def enabled() -> bool:
-    return os.environ.get(ENV_VAR, "").strip().lower() != "off"
+    return flag_enabled(ENV_VAR, logger)
+
+
+_RULE_ID = re.compile(r"\s*((?:[A-Z]{1,5}-?){1,2}[0-9]{1,3})(?![\w-])")
+UNKNOWN_RULE_ID = "UNKNOWN"
+
+
+def shown_rule_id(rule_id: str | None) -> str:
+    """The rule id as Terra may see it: the leading ``SSD-1``-shaped id, else ``UNKNOWN``.
+
+    Text after the id is dropped: Gemma sometimes returns ``SSD-1 - Title`` or a whole table row, and a
+    package could steer it into returning instructions to Terra, which need no tag to be read as ours.
+    """
+    m = _RULE_ID.match(rule_id or "")
+    return m.group(1) if m else UNKNOWN_RULE_ID
 
 
 def rule_text(rule_id: str) -> tuple[str, str]:
@@ -402,13 +424,14 @@ def cited_text(f: Finding, root: pathlib.Path, max_lines: int = 8, max_chars: in
 def findings_text(findings: Sequence[Finding], root: pathlib.Path) -> str:
     lines = []
     for i, f in enumerate(findings, 1):
-        title, desc = rule_text(f.rule_id)
+        rule_id = shown_rule_id(f.rule_id)
+        title, desc = rule_text(rule_id)
         loc = _one_line(f.file) if f.file else "(package)"
         if f.start_line:
             loc += f":{f.start_line}" + (
                 f"-{f.end_line}" if f.end_line and f.end_line != f.start_line else ""
             )
-        entry = f"[{i}] {f.rule_id} {title}. {desc} Location: {loc}"
+        entry = f"[{i}] {rule_id} {title}. {desc} Location: {loc}"
         if quote := cited_text(f, root):
             entry += "\n    Text at location:\n    > " + _data(quote).replace("\n", "\n    > ")
         lines.append(entry)
@@ -483,18 +506,49 @@ def make_client():
         base_url=verifier_base_url(base_url),
         api_key=SecretStr(api_key),
         timeout=timeout(),
-        max_retries=2,
+        max_retries=0,  # _create retries, inside the overall budget
     )
     return llm.root_client
 
 
 def timeout() -> float:
-    """``SKILLSPECTOR_EXA_VERIFIER_TIMEOUT`` in seconds; a non-numeric or non-positive value means 120."""
+    """``SKILLSPECTOR_EXA_VERIFIER_TIMEOUT`` in seconds; a non-numeric or non-positive value means 60."""
     try:
         value = float(os.environ.get(TIMEOUT_ENV_VAR, DEFAULT_TIMEOUT))
     except ValueError:
         return DEFAULT_TIMEOUT
     return value if value > 0 else DEFAULT_TIMEOUT
+
+
+def _retryable(e: Exception) -> bool:
+    """A connection failure or a 408/409/429/5xx answer, as in the OpenAI SDK's own retry rule."""
+    import openai
+
+    if isinstance(e, openai.APIStatusError):
+        return e.status_code in (408, 409, 429) or e.status_code >= 500
+    return isinstance(e, openai.APIConnectionError)
+
+
+def _create(client: Any, deadline: float, **kwargs: Any) -> Any:
+    """``chat.completions.create`` with retries that all end by *deadline* (``time.monotonic()``).
+
+    The SDK's ``timeout`` is per attempt, so with its ``max_retries`` the total can be several times that.
+    """
+    import httpx
+
+    for delay in (*RETRY_DELAYS, None):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("verifier time budget used up")
+        try:
+            return client.chat.completions.create(
+                timeout=httpx.Timeout(left, connect=min(left, CONNECT_TIMEOUT)), **kwargs
+            )
+        except Exception as e:
+            if delay is None or not _retryable(e) or time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def verify(
@@ -532,7 +586,9 @@ def verify(
         user = f"<findings>\n{findings_text(findings, root)}\n</findings>\n\n<skill>\n{pkg}</skill>"
         if cl is None:
             cl = make_client()
-        r = cl.chat.completions.create(
+        r = _create(
+            cl,
+            t + timeout(),
             model=model,
             messages=[{"role": "system", "content": PROMPT}, {"role": "user", "content": user}],
             response_format={

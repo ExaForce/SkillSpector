@@ -31,7 +31,6 @@ with no nested unbounded gaps, so it is linear in the file size.
 from __future__ import annotations
 
 import logging
-import os
 import re
 import sys
 
@@ -41,6 +40,7 @@ from skillspector.nodes.analyzers.pattern_defaults import PatternCategory
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import _analyzer_registry, _fork_context
+from ._flags import flag_enabled
 from ._fork_context import FORK_CONTEXT_PREFIX
 from ._patchlib import PatchDriftError
 
@@ -95,12 +95,7 @@ _TAGS = [PatternCategory.DATA_EXFILTRATION.value]
 
 def _enabled() -> bool:
     """On unless ``SKILLSPECTOR_EXA_CREDENTIAL_RULES=off``."""
-    raw = os.environ.get(CREDENTIAL_RULES_ENV, "").strip().lower()
-    if raw == "off":
-        return False
-    if raw not in ("", "on"):
-        logger.warning("%s=%r is not 'on' or 'off' — using 'on'.", CREDENTIAL_RULES_ENV, raw)
-    return True
+    return flag_enabled(CREDENTIAL_RULES_ENV, logger)
 
 
 def _is_fetch_exec(line: str) -> bool:

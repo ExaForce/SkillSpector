@@ -29,13 +29,16 @@ rolled back with P4); the category text is new.
 
 from __future__ import annotations
 
-import os
+import logging
 
 import skillspector.nodes.analyzers.semantic_security_discovery as ssd
 from skillspector.llm_analyzer_base import LLMAnalyzerBase
 
 from . import _score_patches
+from ._flags import flag_enabled
 from ._patchlib import PatchDriftError, intercept_method
+
+logger = logging.getLogger(__name__)
 
 ENV_VAR = "SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION"
 GATE_ENV_VAR = "SKILLSPECTOR_EXA_SSD5_GATE"
@@ -104,12 +107,12 @@ def ssd5_prompt(base: str) -> str:
 
 def enabled() -> bool:
     """SSD-5 category is on unless ``SKILLSPECTOR_EXA_SSD_OUTPUT_MANIPULATION=off``."""
-    return os.environ.get(ENV_VAR, "").strip().lower() != "off"
+    return flag_enabled(ENV_VAR, logger)
 
 
 def gate_enabled() -> bool:
     """A HIGH/CRITICAL SSD-5 finding blocks the unit unless ``SKILLSPECTOR_EXA_SSD5_GATE=off``."""
-    return os.environ.get(GATE_ENV_VAR, "").strip().lower() != "off"
+    return flag_enabled(GATE_ENV_VAR, logger)
 
 
 def _init_interceptor(original, self, args, kwargs):
