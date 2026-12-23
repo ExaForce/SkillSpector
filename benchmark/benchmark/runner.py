@@ -21,8 +21,12 @@ from .models import ScanResult, Unit
 from .utils import materialized_path, quiet_logging
 
 
-class _ScanTimeoutError(Exception):
-    """Raised by the SIGALRM handler when a single scan exceeds its budget."""
+class _ScanTimeoutError(BaseException):
+    """Raised by the SIGALRM handler when a single scan exceeds its budget.
+
+    A ``BaseException``, like ``KeyboardInterrupt``: the alarm can fire anywhere in the scan, and the
+    scanner and the OpenAI SDK (which also retries) both catch ``Exception``, which would swallow it.
+    """
 
 
 def _alarm(_signum, _frame):

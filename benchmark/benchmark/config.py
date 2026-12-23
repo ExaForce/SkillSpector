@@ -104,6 +104,20 @@ def bedrock_base_url(region: str, model: str = "") -> str:
     return BEDROCK_BASE_URL_TEMPLATE.format(region=region)
 
 
+def verifier_base_url(region: str) -> str:
+    """Terra endpoint: bedrock-mantle serves it only under ``/openai/v1``, whatever the first-pass model.
+
+    Follows ``BEDROCK_BASE_URL`` like the first pass, moving its ``/v1`` route to ``/openai/v1``; an
+    override with any other path is used as it is.
+    """
+    if env := os.environ.get("BEDROCK_BASE_URL"):
+        base = env.rstrip("/")
+        if base.endswith("/v1") and not base.endswith("/openai/v1"):
+            return base.removesuffix("/v1") + "/openai/v1"
+        return env
+    return f"https://bedrock-mantle.{region}.api.aws/openai/v1"
+
+
 def configure_run(no_llm: bool, timeout: float) -> tuple[dict, str, str, str]:
     """Set stable env in the parent (inherited by spawned workers) and return
     ``(worker_cfg, provider, model, region)``.
@@ -145,9 +159,7 @@ def configure_run(no_llm: bool, timeout: float) -> tuple[dict, str, str, str]:
     os.environ["SKILLSPECTOR_PROVIDER"] = PROVIDER
     os.environ["SKILLSPECTOR_MODEL"] = model
     os.environ["OPENAI_BASE_URL"] = bedrock_base_url(region, model)
-    # The Terra verifier is served only under /openai/v1, whatever the first-pass model is.
-    os.environ.setdefault(
-        "SKILLSPECTOR_EXA_VERIFIER_BASE_URL", f"https://bedrock-mantle.{region}.api.aws/openai/v1"
-    )
+    # Always set: health.py knows a verifier-aware run by this variable.
+    os.environ.setdefault("SKILLSPECTOR_EXA_VERIFIER_BASE_URL", verifier_base_url(region))
     cfg.update(mint_bedrock=True, region=region)
     return cfg, PROVIDER, model, region

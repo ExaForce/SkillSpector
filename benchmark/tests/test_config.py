@@ -156,3 +156,20 @@ def test_configure_run_sets_verifier_url_and_model_url(monkeypatch):
         for k in ("SKILLSPECTOR_PROVIDER", "SKILLSPECTOR_MODEL", "OPENAI_BASE_URL",
                   "SKILLSPECTOR_EXA_VERIFIER_BASE_URL"):  # fmt: skip
             os.environ.pop(k, None)
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        (None, "https://bedrock-mantle.us-east-1.api.aws/openai/v1"),
+        ("https://mantle.example/v1", "https://mantle.example/openai/v1"),
+        ("https://mantle.example/v1/", "https://mantle.example/openai/v1"),
+        ("https://mantle.example/openai/v1", "https://mantle.example/openai/v1"),
+        ("https://proxy.example/custom", "https://proxy.example/custom"),
+    ],
+)
+def test_verifier_url_follows_bedrock_base_url(monkeypatch, override, expected):
+    monkeypatch.delenv("BEDROCK_BASE_URL", raising=False)
+    if override:
+        monkeypatch.setenv("BEDROCK_BASE_URL", override)
+    assert config.verifier_base_url("us-east-1") == expected
